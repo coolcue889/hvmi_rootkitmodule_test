@@ -746,22 +746,24 @@ IntExceptKernelLogLinuxInformation(
     {
         char instr[ND_MIN_BUF_SIZE];
         LIX_TASK_OBJECT *pTask;
-
+//存在触发异常时的指令数据
         if (Originator->Instruction)
-        {
+        {//将指令转换为文本存入instr数组
             NDSTATUS s = NdToText(Originator->Instruction, Originator->Original.Rip, sizeof(instr), instr);
+            //转换失败
             if (!ND_SUCCESS(s))
             {
                 memcpy(instr, EXPORT_NAME_UNKNOWN, sizeof(EXPORT_NAME_UNKNOWN));
             }
         }
         else
-        {
+        {//指令不存在
             memcpy(instr, EXCEPTION_NO_INSTRUCTION, sizeof(EXCEPTION_NO_INSTRUCTION));
         }
 
         if (pDriver == gGuest.KernelDriver)
         {
+            //通过RIP解析符号名称，symbol数组用于存储符号名称
             status = IntKsymFindByAddress(Originator->Original.Rip, sizeof(symbol), symbol, NULL, NULL);
             if (!INT_SUCCESS(status))
             {
@@ -795,7 +797,7 @@ IntExceptKernelLogLinuxInformation(
             rem -= ret;
             l += ret;
         }
-
+        //RIP来自哪里
         if (Originator->Original.Section[0] != 0)
         {
             ret = snprintf(l, rem, " (%s)", Originator->Original.Section);
@@ -810,7 +812,7 @@ IntExceptKernelLogLinuxInformation(
                 l += ret;
             }
         }
-
+        //存在符号名称，输出
         if (symbol[0] != 0)
         {
             ret = snprintf(l, rem, " (%s)", symbol);
@@ -825,7 +827,7 @@ IntExceptKernelLogLinuxInformation(
                 l += ret;
             }
         }
-
+        //存在指令数据，输出
         if (instr[0] != 0)
         {
             ret = snprintf(l, rem, ", Instr: %s", instr);
@@ -872,7 +874,10 @@ IntExceptKernelLogLinuxInformation(
         }
 
         LOG("%s\n", gExcLogLine);
-
+    //Original.Rip 和 Return.Rip：这是 Originator 结构体中的两个字段，分别表示：
+    //Original.Rip：触发异常的原始指令指针（RIP，指令指针寄存器）。
+    //Return.Rip：异常处理完成后返回的指令指针。
+    //这两个字段通常用于比较异常发生前后的执行流是否一致。
         // Log the return driver too, if we have one and the rip is different
         if (pRetDriver && Originator->Original.Rip != Originator->Return.Rip)
         {
@@ -915,7 +920,7 @@ IntExceptKernelLogLinuxInformation(
                 rem -= ret;
                 l += ret;
             }
-
+            //return存储返回地址相关内容，此处为返回地址处所在内存段名称（代码段 数据段）
             if (Originator->Return.Section[0] != 0)
             {
                 ret = snprintf(l, rem, "(%s)", Originator->Return.Section);
@@ -952,7 +957,7 @@ IntExceptKernelLogLinuxInformation(
 
     l = gExcLogLine;
     rem = sizeof(gExcLogLine);
-
+//根据受害者区域的不同类型，打印不同的信息
     if (Victim->ZoneType == exceptionZoneMsr)
     {
         IntExceptPrintMsrInfo(Victim, "Victim    -> Msr: ", l, rem);
@@ -1072,7 +1077,7 @@ IntExceptKernelLogLinuxInformation(
             rem -= ret;
             l += ret;
         }
-
+//根据区域标志输出
         if (Victim->ZoneFlags)
         {
             ret = snprintf(l, rem, ", Flags:%s%s%s%s%s (0x%llx)",
@@ -2027,7 +2032,7 @@ IntExceptKernelLogWindowsInformation(
     }
 }
 
-
+//输出代码块
 void
 IntExceptKernelLogInformation(
     _In_ EXCEPTION_VICTIM_ZONE *Victim,

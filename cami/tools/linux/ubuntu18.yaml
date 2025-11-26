@@ -1,0 +1,257 @@
+!intro_update_lix_supported_os
+version: 5.4.0-84-generic*
+
+fields: !opaque_structures
+    type: lix_fields
+    os_structs:
+        Info: !opaque_fields
+            ThreadSize: 0x2000
+            HasModuleLayout: 0x0001
+            HasVdsoImageStruct: 0x0000
+            HasSmallSlack: 0x0000
+            HasKsymRelative: 0x0001
+            HasKsymAbsolutePercpu: 0x0001
+            HasKsymSize: 0x0000
+            HasAlternateSyscall: 0x0000
+            HasVmaAdjustExpand: 0x0000
+            HasVdsoFixed: 0x0001
+            HasKsymReducedSize: 0x0001
+        Module: !opaque_fields
+            Sizeof: 0x0200
+            ListOffset: 0x0004
+            NameOffset: 0x000c
+            SymbolsOffset: 0x008c
+            NumberOfSymbolsOffset: 0x0094
+            GplSymbolsOffset: 0x00b8
+            NumberOfGplSymbolsOffset: 0x00b4
+            InitOffset: 0x00f0
+            ModuleInitOffset: 0x0000
+            ModuleCoreOffset: 0x0000
+            InitSizeOffset: 0x0000
+            CoreSizeOffset: 0x0000
+            InitTextSizeOffset: 0x0000
+            CoreTextSizeOffset: 0x0000
+            InitRoSizeOffset: 0x0000
+            CoreRoSizeOffset: 0x0000
+            CoreLayoutOffset: 0x0100
+            InitLayoutOffset: 0x0130
+            StateOffset: 0x0000
+        Binprm: !opaque_fields
+            Sizeof: 0x0154
+            MmOffset: 0x0008
+            FileOffset: 0x001c
+            CredOffset: 0x0020
+            FilenameOffset: 0x0034
+            InterpOffset: 0x0038
+            Vma: 0x0000
+            Argc: 0x002c
+        Vma: !opaque_fields
+            VmaStartOffset: 0x0000
+            VmaEndOffset: 0x0004
+            VmNextOffset: 0x0008
+            VmPrevOffset: 0x000c
+            MmOffset: 0x0020
+            FlagsOffset: 0x002c
+            FileOffset: 0x0054
+            RbNodeOffset: 0x0010
+        Dentry: !opaque_fields
+            ParentOffset: 0x0010
+            NameOffset: 0x0014
+            DinameOffset: 0x0024
+            InodeOffset: 0x0020
+        MmStruct: !opaque_fields
+            PgdOffset: 0x0024
+            MmUsersOffset: 0x002c
+            MmCountOffset: 0x0030
+            MmListOffset: 0x0058
+            StartCodeOffset: 0x008c
+            EndCodeOffset: 0x0090
+            StartDataOffset: 0x0094
+            EndDataOffset: 0x0098
+            FlagsOffset: 0x01d8
+            ExeFileOffset: 0x01f0
+            VmaOffset: 0x0000
+            StartStack: 0x00a4
+            RbNodeOffset: 0x0004
+        TaskStruct: !opaque_fields
+            StackOffset: 0x000c
+            UsageOffset: 0x0010
+            FlagsOffset: 0x0014
+            TasksOffset: 0x0314
+            PidOffset: 0x03b4
+            TgidOffset: 0x03b8
+            RealParentOffset: 0x03c0
+            ParentOffset: 0x03c4
+            MmOffset: 0x033c
+            StartTimeOffset: 0x0460
+            CommOffset: 0x04c0
+            SignalOffset: 0x04f4
+            ExitCodeOffset: 0x0374
+            ThreadNodeOffset: 0x0418
+            ThreadGroupOffset: 0x0410
+            CredOffset: 0x04b8
+            FsOffset: 0x04e8
+            FilesOffset: 0x04ec
+            NsProxyOffset: 0x04f0
+            GroupLeader: 0x03d8
+            ExitSignal: 0x0378
+            InExecve: 0x038c
+            InExecveBit: 0x0000
+            ThreadStructSp: 0x001c
+            AltStackSp: 0x0524
+        Fs: !opaque_fields
+            Sizeof: 0x0024
+            RootOffset: 0x0014
+            PwdOffset: 0x001c
+        FdTable: !opaque_fields
+            MaxFdsOffset: 0x0000
+            FdOffset: 0x0004
+        Files: !opaque_fields
+            Sizeof: 0x0100
+            FdtOffset: 0x0014
+        Inode: !opaque_fields
+            Sizeof: 0x0188
+            ImodeOffset: 0x0000
+            UidOffset: 0x0004
+            GidOffset: 0x0008
+        Socket: !opaque_fields
+            StateOffset: 0x0000
+            TypeOffset: 0x0004
+            FlagsOffset: 0x0008
+            SkOffset: 0x0010
+        Sock: !opaque_fields
+            Sizeof: 0x0070
+            NumOffset: 0x000e
+            DportOffset: 0x000c
+            DaddrOffset: 0x0000
+            RcvSaddrOffset: 0x0004
+            FamilyOffset: 0x0010
+            StateOffset: 0x0012
+            ProtoOffset: 0x0020
+            V6DaddrOffset: 0x0028
+            V6RcvSaddrOffset: 0x0038
+        Cred: !opaque_fields
+            Sizeof: 0x007c
+            UsageOffset: 0x0000
+            RcuOffset: 0x0074
+        NsProxy: !opaque_fields
+            CountOffset: 0x0000
+            UtsOffset: 0x0004
+            IpcOffset: 0x0008
+            MntOffset: 0x000c
+            PidOffset: 0x0010
+            NetOffset: 0x0014
+        Ungrouped: !opaque_fields
+            FileDentryOffset: 0x000c
+            ProtoNameOffset: 0x00bc
+            SignalListHeadOffset: 0x000c
+            SocketAllocVfsInodeOffset: 0x0080
+            Running: 0x0002
+            FilePathOffset: 0x0008
+            SignalNrThreadsOffset: 0x0008
+hooks:
+    - !intro_update_lix_hook
+        name: commit_creds
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: arch_jump_label_transform
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: module_param_sysfs_setup
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: module_param_sysfs_remove
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: wake_up_new_task
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: flush_old_exec
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: do_exit
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: arch_ptrace
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: process_vm_rw_core
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: __vma_link_rb
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: change_protection
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: __vma_adjust
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: __vma_rb_erase
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: expand_downwards
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: complete_signal
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: text_poke
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: __text_poke
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: panic
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: crash_kexec
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: __access_remote_vm
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: mprotect_fixup
+        handler: 0
+        skip_on_boot: 0
+

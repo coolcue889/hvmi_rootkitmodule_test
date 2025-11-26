@@ -144,7 +144,7 @@ std::string newUUID()
 {
 	return "00000000-0000-0000-0000-000000000000";
 }
-
+//检查参数中的标志位，如果某个标志位被设置，则将字符串添加到ret中
 std::string introOptionsToString( uint64_t options )
 {
 	std::string ret;
@@ -271,7 +271,7 @@ std::string ipv6AddrToString( const BYTE addr[16] )
 
 	return ss.str();
 }
-
+//从连接事件中提取地址
 void extractAddresses( const EVENT_CONNECTION_EVENT &connection, std::string &localAddress, std::string &remoteAddress )
 {
 	switch ( connection.Family ) {
@@ -443,7 +443,7 @@ const char *errorStateToString( INTRO_ERROR_STATE errorState )
 }
 
 #undef __case
-
+//检查文件名是否有可执行文件的扩展名
 bool hasExecutableExtension( const std::string &filename )
 {
 	size_t pos = filename.rfind( '.' );
@@ -472,7 +472,7 @@ INTSTATUS IntInit( PGLUE_IFACE GlueInterfaceBuffer, PUPPER_IFACE UpperInterface 
 
 INTSTATUS IntUninit();
 }
-
+//初始化introcore,设置接口
 IntrocoreManager::IntrocoreManager( bdvmi::Driver &driver, bdvmi::EventManager &eventManager,
                                     const std::string &domainName, HvmiSettings &settings )
     : domainName_{ domainName }
@@ -613,7 +613,7 @@ IntrocoreManager::IntrocoreManager( bdvmi::Driver &driver, bdvmi::EventManager &
 	if ( !driver_.maxGPFN( val ) )
 		throw std::runtime_error( "failed to compute MAXGPFN for the guest" );
 }
-
+//析构函数，用于在对象销毁时执行清理操作
 IntrocoreManager::~IntrocoreManager()
 {
 	if ( debugCommandsThread_.isRunning() )
@@ -636,7 +636,7 @@ IntrocoreManager::~IntrocoreManager()
 
 	bdvmi::logger << bdvmi::INFO << "Introcore shutdown complete" << std::flush;
 }
-
+//调用bdvmi中的等待事件接口，正式开始收集事件
 void IntrocoreManager::collectEvents()
 {
 	try {
@@ -648,7 +648,7 @@ void IntrocoreManager::collectEvents()
 		bdvmi::logger << bdvmi::ERROR << "Error while collecting events" << std::flush;
 	}
 }
-
+//根据操作系统的请求添加或移除受保护的进程
 INTSTATUS IntrocoreManager::addRemProtectedProcessByOS( const std::string &process, DWORD ProtectionMask, BOOLEAN Add,
                                                         QWORD id )
 {
@@ -755,7 +755,7 @@ bool IntrocoreManager::disableIntrocore()
 
 	return ret;
 }
-
+//用于将指定的实时更新文件映射到内存中，并返回文件的内容和大小
 bool IntrocoreManager::mapLiveUpdateFile( const std::string &filename, PBYTE &bytes, DWORD &size )
 {
 	if ( filename.empty() ) {
@@ -779,7 +779,7 @@ bool IntrocoreManager::mapLiveUpdateFile( const std::string &filename, PBYTE &by
 
 	return false;
 }
-
+//开启新虚拟机通知
 bool IntrocoreManager::newGuestNotification()
 {
 	uint64_t    introspectionOptions;
@@ -803,11 +803,12 @@ bool IntrocoreManager::newGuestNotification()
 
 	PBYTE liveUpdateBuf  = nullptr;
 	DWORD liveUpdateSize = 0;
-
+//将那个二进制文件？映射到内存中
 	mapLiveUpdateFile( liveUpdateFile, liveUpdateBuf, liveUpdateSize );
 
 	// If liveUpdateBuf remains nullptr, NewGuestNotification() will fail, so we don't need to do
 	// anything special.
+	//调用introapi中的intNewGuestNotification函数，introcore的入口点
 	INTSTATUS ret = iface_.NewGuestNotification( this, introspectionOptions, liveUpdateBuf, liveUpdateSize );
 
 	if ( !INT_SUCCESS( ret ) ) {
@@ -830,7 +831,7 @@ bool IntrocoreManager::newGuestNotification()
 
 	return true;
 }
-
+//CR写事件回调函数
 INTSTATUS
 IntrocoreManager::CRWrite( DWORD CpuNumber, DWORD Cr, QWORD OldValue, QWORD NewValue, const bdvmi::Registers &regs,
                            INTRO_ACTION *Action )
@@ -853,7 +854,7 @@ IntrocoreManager::CRWrite( DWORD CpuNumber, DWORD Cr, QWORD OldValue, QWORD NewV
 
 	return ret;
 }
-
+//EPT违规事件回调函数
 INTSTATUS
 IntrocoreManager::EPTViolation( QWORD PhysicalAddress, QWORD VirtualAddress, DWORD CpuNumber, INTRO_ACTION *Action,
                                 BYTE Type, const bdvmi::Registers &regs, bdvmi::EmulatorContext &emulatorCtx )
@@ -880,7 +881,7 @@ IntrocoreManager::EPTViolation( QWORD PhysicalAddress, QWORD VirtualAddress, DWO
 
 	return ret;
 }
-
+//MSR违规事件回调函数
 INTSTATUS
 IntrocoreManager::MSRViolation( DWORD Msr, IG_MSR_HOOK_TYPE Flags, INTRO_ACTION *Action, QWORD OriginalValue,
                                 QWORD *NewValue, DWORD CpuNumber )
@@ -894,7 +895,7 @@ IntrocoreManager::MSRViolation( DWORD Msr, IG_MSR_HOOK_TYPE Flags, INTRO_ACTION 
 
 	return callback( this, Msr, Flags, Action, OriginalValue, NewValue, CpuNumber );
 }
-
+//VMcall事件回调函数
 INTSTATUS
 IntrocoreManager::VMCALL( DWORD CpuNumber, const bdvmi::Registers &regs )
 {
@@ -919,7 +920,7 @@ IntrocoreManager::VMCALL( DWORD CpuNumber, const bdvmi::Registers &regs )
 
 	return ret;
 }
-
+//XCR写事件回调函数
 INTSTATUS IntrocoreManager::XSETBV( DWORD CpuNumber, INTRO_ACTION *Action )
 {
 	PFUNC_IntXcrWriteCallback callback = xcrWriteCallback_;
@@ -931,7 +932,7 @@ INTSTATUS IntrocoreManager::XSETBV( DWORD CpuNumber, INTRO_ACTION *Action )
 
 	return callback( this, CpuNumber, Action );
 }
-
+//断点事件回调函数
 INTSTATUS IntrocoreManager::breakpoint( DWORD CpuNumber, const bdvmi::Registers &regs, QWORD Gpa )
 {
 	PFUNC_IntBreakpointCallback callback = breakpointCallback_;
@@ -951,7 +952,7 @@ INTSTATUS IntrocoreManager::breakpoint( DWORD CpuNumber, const bdvmi::Registers 
 
 	return ret;
 }
-
+//事件注入回调函数
 INTSTATUS IntrocoreManager::injection( DWORD Vector, QWORD ErrorCode, QWORD Cr2, DWORD CpuNumber,
                                        const bdvmi::Registers &regs )
 {
@@ -972,7 +973,7 @@ INTSTATUS IntrocoreManager::injection( DWORD Vector, QWORD ErrorCode, QWORD Cr2,
 
 	return ret;
 }
-
+//描述符访问事件回调函数
 INTSTATUS IntrocoreManager::descriptorAccess( DWORD CpuNumber, const bdvmi::Registers &regs, DWORD Flags,
                                               INTRO_ACTION *Action )
 {
@@ -993,7 +994,7 @@ INTSTATUS IntrocoreManager::descriptorAccess( DWORD CpuNumber, const bdvmi::Regi
 
 	return ret;
 }
-
+//生成一个新的会话ID
 void IntrocoreManager::generateSessionId()
 {
 	uint32_t startTime = driver_.startTime();
@@ -1007,14 +1008,14 @@ void IntrocoreManager::generateSessionId()
 
 	// sessionId_ = ??
 }
-
+//注入一个进程代理
 bool IntrocoreManager::injectAgent( const Tool & /* agent */ )
 {
 	bdvmi::logger << bdvmi::ERROR << "Agent injection is not supported yet!" << std::flush;
 
 	return false;
 }
-
+//注入日志收集器
 bool IntrocoreManager::injectLogCollector( const Tool &tool, bool getStdout )
 {
 	if ( disableIntroInProgress_ )
@@ -1047,7 +1048,7 @@ bool IntrocoreManager::injectLogCollector( const Tool &tool, bool getStdout )
 
 	return false;
 }
-
+//注入一个进程代理杀手
 bool IntrocoreManager::injectAgentKiller()
 {
 	if ( guestNotRunning_ || disableIntroInProgress_ )
@@ -1110,7 +1111,7 @@ bool IntrocoreManager::injectAgent( const std::string &exeFile, const std::strin
 
 	return false;
 }
-
+//请求虚拟机信息，主要信息有寄存器信息、IDT信息、CS类型信息、寄存器状态信息
 INTSTATUS IntrocoreManager::IntQueryGuestInfo( void *GuestHandle, DWORD InfoClass, void *InfoParam, void *Buffer,
                                                DWORD BufferLength )
 {
@@ -1528,7 +1529,7 @@ INTSTATUS IntrocoreManager::IntGpaToHpa( void * /* GuestHandle */, QWORD /* Gpa 
 	// Implemented.
 	return INT_STATUS_UNSUCCESSFUL;
 }
-
+//将物理地址映射到主机地址
 INTSTATUS IntrocoreManager::IntPhysMemMapToHost( void *GuestHandle, QWORD PhysAddress, DWORD Length, DWORD Flags,
                                                  void **HostPtr )
 {
@@ -1554,7 +1555,7 @@ INTSTATUS IntrocoreManager::IntPhysMemMapToHost( void *GuestHandle, QWORD PhysAd
 			return INT_STATUS_UNSUCCESSFUL;
 	}
 }
-
+//取消物理地址映射
 INTSTATUS IntrocoreManager::IntPhysMemUnmap( void *GuestHandle, void **HostPtr )
 {
 	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );
@@ -1568,7 +1569,7 @@ INTSTATUS IntrocoreManager::IntPhysMemUnmap( void *GuestHandle, void **HostPtr )
 	*HostPtr = nullptr;
 	return INT_STATUS_SUCCESS;
 }
-
+//获取物理页类型
 INTSTATUS IntrocoreManager::IntGetPhysicalPageTypeFromMtrrs( void *GuestHandle, QWORD Gpa, IG_MEMTYPE *MemType )
 {
 	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );
@@ -1658,7 +1659,7 @@ INTSTATUS IntrocoreManager::IntDisableCrWriteExit( void *GuestHandle, DWORD Cr )
 
 	return ( pim->eventManager_.disableCrEvents( Cr ) ? INT_STATUS_SUCCESS : INT_STATUS_UNSUCCESSFUL );
 }
-
+//获取指定的EPT页面的保护属性
 INTSTATUS IntrocoreManager::IntGetEPTPageProtection( void *GuestHandle, DWORD EptIndex, QWORD Address, BYTE *Read,
                                                      BYTE *Write, BYTE *Execute )
 {
@@ -1677,7 +1678,7 @@ INTSTATUS IntrocoreManager::IntGetEPTPageProtection( void *GuestHandle, DWORD Ep
 
 	return INT_STATUS_SUCCESS;
 }
-
+//设置指定的EPT页面的保护属性
 INTSTATUS IntrocoreManager::IntSetEPTPageProtection( void *GuestHandle, DWORD EptIndex, QWORD Address, BYTE Read,
                                                      BYTE Write, BYTE Execute )
 {
@@ -1959,7 +1960,7 @@ INTSTATUS IntrocoreManager::RwSpinLockReleaseExclusive( void *SpinLock )
 
 	return INT_STATUS_SUCCESS;
 }
-
+//注册introcore事件回调函数
 INTSTATUS IntrocoreManager::IntRegisterIntroCallHandler( void *GuestHandle, PFUNC_IntIntroCallCallback Callback )
 {
 	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );
@@ -2135,10 +2136,13 @@ INTSTATUS IntrocoreManager::ReserveVaSpaceWithPt( void * /* GuestHandle */, void
 
 	return INT_STATUS_SUCCESS;
 }
-
+//事件通告 处理和通知内省引擎发生的特定事件。该函数接受事件的详细信息，并根据事件类型执行相应的处理逻辑。
+//接收四个参数，一个通信使用的不透明指针，在glue.c中全局定义
+//一个事件类型枚举，一个事件缓冲区以及缓冲区大小
 INTSTATUS IntrocoreManager::IntIntroEventNotify( void *GuestHandle, DWORD EventClass, void *Parameters,
                                                  SIZE_T /* EventSize */ )
 {
+	//static_cast 是一种安全的显式类型转换，用于在已知类型之间进行转换
 	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );
 
 	if ( !pim )
@@ -2158,7 +2162,7 @@ INTSTATUS IntrocoreManager::IntIntroEventNotify( void *GuestHandle, DWORD EventC
 	}
 
 	pim->saveLastEvent( static_cast<INTRO_EVENT_TYPE>( EventClass ), Parameters, eventUUID );
-
+//根据传入的事件类型进行处理
 	switch ( EventClass ) {
 
 		case introEventEptViolation: {
@@ -2726,7 +2730,7 @@ INTSTATUS IntrocoreManager::IntIntroEventNotify( void *GuestHandle, DWORD EventC
 
 	return INT_STATUS_SUCCESS;
 }
-
+//用于格式化和打印调试信息
 INTSTATUS IntrocoreManager::IntTracePrint( const CHAR *File, DWORD Line, const CHAR *Format, ... )
 {
 	char    buf[1024] = {};
@@ -2754,7 +2758,7 @@ INTSTATUS IntrocoreManager::IntTracePrint( const CHAR *File, DWORD Line, const C
 
 	return INT_STATUS_SUCCESS;
 }
-
+//分配内存
 INTSTATUS IntrocoreManager::MemAllocWithTagAndInfo( void **Address, size_t Size, DWORD /* Tag */ )
 {
 	*Address = calloc( 1, Size );
@@ -2764,7 +2768,7 @@ INTSTATUS IntrocoreManager::MemAllocWithTagAndInfo( void **Address, size_t Size,
 
 	return INT_STATUS_SUCCESS;
 }
-
+//释放内存
 INTSTATUS IntrocoreManager::MemFreeWithTagAndInfo( void **Address, DWORD /* Tag */ )
 {
 	if ( Address ) {
@@ -2891,7 +2895,7 @@ INTSTATUS IntrocoreManager::InjectTrap( void *GuestHandle, DWORD CpuNumber, BYTE
 
 	return INT_STATUS_SUCCESS;
 }
-
+//加载白名单
 bool IntrocoreManager::loadExceptions( const std::string &file )
 {
 	if ( file.empty() )
@@ -2950,7 +2954,7 @@ bool IntrocoreManager::loadExceptions( const std::string &file )
 
 	return true;
 }
-
+//更新白名单
 INTSTATUS
 IntrocoreManager::updateExceptions()
 {
@@ -3121,7 +3125,7 @@ IntrocoreManager::updateIntrocoreOptions( const HvmiSettings &settings )
 
 	return ret;
 }
-
+//激活自省通知
 INTSTATUS IntrocoreManager::NotifyIntrospectionActivated( void *GuestHandle )
 {
 	START_FAILING_IF_FUZZING();
@@ -3152,7 +3156,7 @@ INTSTATUS IntrocoreManager::NotifyIntrospectionDetectedOs( void *GuestHandle, PG
 
 	return INT_STATUS_SUCCESS;
 }
-
+//请求VCPUS暂停
 INTSTATUS IntrocoreManager::RequestVcpusPause( void *GuestHandle )
 {
 	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );

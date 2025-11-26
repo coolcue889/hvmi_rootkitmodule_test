@@ -24,6 +24,7 @@
 ///
 /// Users of this buffer must zero it before using it, in order to make sure that previously sent information will
 /// not be included in a new alert.
+//联合体结构所有成员共享同一内存，里面包含了所有的事件类型
 GENERIC_ALERT gAlert = {0};
 
 

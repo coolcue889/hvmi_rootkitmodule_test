@@ -176,6 +176,7 @@ int do_work( void )
 
 	try {
 		HvmiSettings settings;
+		//设置（加载）配置文件和内核偏移量的二进制文件
 		settings.loadDaemonSettings();
 
 		bdvmi::BackendFactory bf( settings.backend_ );

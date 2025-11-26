@@ -306,7 +306,7 @@ IntLixApiHookAll(
             }
         }
     }
-
+//往客户端的虚拟内存范围写数据
     status = IntKernVirtMemWrite(gLixGuest->MmAlloc.Detour.Data.Address, sizeof(QWORD), &gGuest.CoreOptions.Current);
     if (!INT_SUCCESS(status))
     {

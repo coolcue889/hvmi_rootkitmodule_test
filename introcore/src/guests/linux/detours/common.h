@@ -12,12 +12,17 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <errno.h>
-
+//把函数对齐到 16 字节边界,使
+//手写汇编 trampolines 在内存布局上可预测（有助于生成跳转表、内联汇编对齐或性能优化）
 #define __fn_aligned        __attribute__((aligned(16)))
+// 用于那些含有手写汇编、naked/trampoline 代码或需要自己保存/恢复寄存器的 detour/handler
+// ，从而避免编译器插入或依赖常规寄存器保存/恢复序列，保证寄存器语义对手写汇编可控且一致。
 #define __fn_save_all       __attribute__((no_caller_saved_registers))
 
 #define __section(S)        __attribute__((section (S)))
 
+//给 detour/trampoline/handler 等低级钩子函数加上该属性
+//确保对齐和可预测的寄存器行为，便于在裸汇编中进行寄存器保存/恢复与 vmcall 参数传递。
 #define __default_fn_attr   __fn_save_all __fn_aligned
 #define __fn_naked          __attribute__((naked))
 
@@ -68,7 +73,9 @@
         .Address = (unsigned long)&fn_name ##  _ ## hijack_fn_name ## _trampoline,  \
         .RelocatedCode = (unsigned long)&fn_name ## _ ## hijack_fn_name ## _reloc   \
     }
-
+//把值放到指定寄存器
+// asm volatile("" :: "r" (__p1)); 是一个空的内联汇编语句，用来告诉编译器该变量被“使用”了
+// （以输入操作数形式），从而防止编译器优化掉寄存器赋值并确保寄存器在此点上装有期望的值。
 #define __vmcall_param_1(param) \
     register size_t __p1 asm("r8") = (size_t)(param); asm volatile("" :: "r" (__p1));
 

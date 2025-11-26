@@ -144,7 +144,6 @@ static INTSTATUS
 IntLixDrvActivateProtection(
     _In_ KERNEL_DRIVER *Driver
     )
-///
 /// @brief Activates protection for the provided driver.
 ///
 /// This function activates protection only if the guest options has the #INTRO_OPT_PROT_KM_LX_MODULES flag.
@@ -163,20 +162,20 @@ IntLixDrvActivateProtection(
     {
         return INT_STATUS_NOT_NEEDED_HINT;
     }
-
+//检测驱动是否已经初始化
     if (!Driver->Lix.Initialized)
     {
         WARNING("[WARNING]_IntLixDrvActivateProtection called but driver %s is not initialized yet!\n",
                 (char *)Driver->Name);
         return INT_STATUS_NOT_INITIALIZED_HINT;
     }
-
+//是否已经保护
     if (Driver->Protected)
     {
         TRACE("[INFO] Driver %s is already protected.", (char *)Driver->Name);
         return INT_STATUS_ALREADY_INITIALIZED_HINT;
     }
-
+//创建一个hook对象，这个对象可以是多个已被hook的区域的容器，此处指向了内核模块部分？
     status = IntHookObjectCreate(introObjectTypeKmModule, 0, &Driver->HookObject);
     if (!INT_SUCCESS(status))
     {
@@ -184,7 +183,8 @@ IntLixDrvActivateProtection(
               (char *)Driver->Name);
         return status;
     }
-
+//将这个 对象 和多个虚拟内存区域关联起来 此处为从模块基址到 RoSize 的区域
+//关键参数有核心基址，核心大小，hook类型，hook回调函数，上下文信息（Driver）
     status = IntHookObjectHookRegion(Driver->HookObject, 0, Driver->Lix.CoreLayout.Base, Driver->Lix.CoreLayout.RoSize,
                                      IG_EPT_HOOK_WRITE, IntLixDrvHandleWrite, Driver, 0, NULL);
     if (!INT_SUCCESS(status))
@@ -455,13 +455,13 @@ IntLixDrvSendEvent(
     {
         return INT_STATUS_NOT_NEEDED_HINT;
     }
-
+//将全局变量gAlert.Module的地址赋值给pEvent，galert是全局警报的缓冲区
     pEvent = &gAlert.Module;
     memzero(pEvent, sizeof(*pEvent));
 
     pEvent->Loaded = Loaded;
     pEvent->Protected = TRUE;
-
+//将内核模块信息保存在警报中
     IntAlertFillLixKmModule(Driver, &pEvent->Module);
 
     if (!StaticDetected)
@@ -1265,7 +1265,7 @@ IntLixDrvHandleWrite(
     BOOLEAN informationOnly = FALSE;
 
     UNREFERENCED_LOCAL_VARIABLE(reason);
-
+//验证输入参数是否有效
     if (NULL == Context)
     {
         return INT_STATUS_INVALID_PARAMETER_1;
@@ -1280,22 +1280,22 @@ IntLixDrvHandleWrite(
     {
         return INT_STATUS_INVALID_PARAMETER_5;
     }
-
+//初始化操作，设置行为默认为阻止
     *Action = introGuestNotAllowed;
     pDriver = Context;
     pGvaHook = (HOOK_GVA *)(((HOOK_GPA *)Hook)->Header.ParentHook);
-
+//检查虚拟地址是否在活动修补程序范围内
     if (IntLixDrvIsActivePatch(pGvaHook->GvaPage + (Address & PAGE_OFFSET)))
     {
         for (DWORD index = 0; index < ARRAYSIZE(gLixGuest->ActivePatch); index++)
-        {
+        {   //检查当前指令修改区域是否为test_poke
             status = IntLixDrvIsLegitimateTextPoke(Hook, Address, &gLixGuest->ActivePatch[index], Action);
             if (INT_SUCCESS(status))
             {
                 break;
             }
         }
-
+//合法则返回成功
         if (INT_SUCCESS(status) && (*Action == introGuestAllowed))
         {
             return INT_STATUS_SUCCESS;
@@ -1307,7 +1307,7 @@ IntLixDrvHandleWrite(
                     Address, pGvaHook->GvaPage + (Address & PAGE_OFFSET), status);
         }
     }
-
+//系统启动检查，系统正在启动时允许写操作，为了避免在启动过程中阻止合法的内存修改
     if (IntLixDrvSystemBooting())
     {
         *Action = introGuestAllowed;
@@ -1315,7 +1315,7 @@ IntLixDrvHandleWrite(
     }
 
     STATS_ENTER(statsExceptionsKern);
-
+//获取写操作发起者的信息
     status = IntExceptKernelGetOriginator(&originator, 0);
     if (status == INT_STATUS_EXCEPTION_BLOCK)
     {
@@ -1328,7 +1328,7 @@ IntLixDrvHandleWrite(
         reason = introReasonInternalError;
         informationOnly = TRUE;
     }
-
+//获取受影响区域的信息
     status = IntExceptGetVictimEpt(pDriver, Address, pGvaHook->GvaPage + (Address & PAGE_OFFSET),
                                    introObjectTypeKmModule, ZONE_WRITE, &victim);
     if (!INT_SUCCESS(status))
@@ -1344,11 +1344,12 @@ IntLixDrvHandleWrite(
     }
     else
     {
+        //触发异常处理机制，根据策略决定是否允许写操作
         IntExcept(&victim, &originator, exceptionTypeKm, Action, &reason, introEventEptViolation);
     }
 
     STATS_EXIT(statsExceptionsKern);
-
+//如果需要采取进一步的保护措施，则发送违规事件通知
     if (IntPolicyCoreTakeAction(pDriver->ProtectionFlag,  Action, &reason))
     {
         IntLixDrvSendViolationEvent(pDriver, &originator, &victim, Hook, Address, *Action, reason);

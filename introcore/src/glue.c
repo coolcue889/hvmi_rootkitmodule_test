@@ -1060,7 +1060,7 @@ IntNotifyIntroEvent(
 
     return gIface.NotifyIntrospectionAlert(gIntHandle, EventClass, Param, EventSize);
 }
-
+ 
 
 INTSTATUS
 IntGetAgentContent(

@@ -983,7 +983,7 @@ IntDetSetLixHook(
     {
         return INT_STATUS_INVALID_PARAMETER_2;
     }
-
+//把当前 protection/options 写入 hypercall page
     status = IntKernVirtMemRead(FunctionAddress, sizeof(functionCode), functionCode, NULL);
     if (!INT_SUCCESS(status))
     {
@@ -1040,6 +1040,7 @@ IntDetSetLixHook(
 
     InsertTailList(&gDetours.DetoursList, &pDetour->Link);
 
+    //初始化detour表
     gDetours.LixDetourTable[FnDetour->Id] = pDetour;
 
     LOG("[DETOUR] %llx: handler @ %llx (%s)\n",
@@ -1638,6 +1639,8 @@ IntDetCallCallback(
         if (!pDet->Disabled)
         {
             pDet->HitCount++;
+            //这里直接用寄存器里的detour id去查detour数组是为了通过快速路径调用
+            //更快可靠性更高（避免依赖运行时结构状态）
             status = gLixHookHandlersx64[gVcpu->Regs.Rbx].Callback(pDet);
         }
         else

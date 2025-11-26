@@ -164,7 +164,7 @@ bool HvmiSettings::parseSettingsJson( const std::string &contents )
 
 		return false;
 	}
-
+//实现基础成员变量的赋值和根据布尔配置设置后端与功能位掩码
 	policiesDir_    = settings["policiesDir"].asString();
 	exceptionsFile_ = settings["exceptionsFile"].asString();
 	liveUpdateFile_ = settings["liveUpdateFile"].asString();
@@ -198,7 +198,7 @@ bool HvmiSettings::parseSettingsJson( const std::string &contents )
 
 	for ( int i = 0; i < static_cast<int>( settings["ignoredDomains"].size() ); i++ )
 		ignoredDomains_.insert( settings["ignoredDomains"][i].asString() );
-
+//调用 loadDefaultPolicy() 去加载并解析默认策略文件
 	return loadDefaultPolicy();
 }
 

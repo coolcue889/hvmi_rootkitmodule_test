@@ -35,23 +35,34 @@ functions = [
 ]
 
 class Offsets(gdb.Command):
+    #当在 GDB 中输入 all-offsets 时
+    #GDB 会调用 Offsets 中实现的 invoke 方法来处理该命令
     def __init__(self):
         super (Offsets, self).__init__ ('all-offsets', gdb.COMMAND_DATA)
+
+    #将一个 GDB/调试器返回的复合类型（struct）展平成“字段名 -> 字节偏移”映射
+    #按字段逐个遍历并计算每个字段相对于父结构的字节偏移。
 
     def dump_struct(self, struct, fields=[], parent_offset=0):
         for field in struct.fields():
             offset  = parent_offset + field.bitpos // 8
+            #如果字段无名（通常表示匿名或嵌套的子结构）
+            # 递归展开子结构并把当前偏移当作父偏移传入
             if not field.name:
                 self.dump_struct(field.type, fields, offset)
             else:
                 fields[field.name] = offset
 
-
+#获取指定结构体的字段偏移表，放到一个有序字典中
     def get_fields(self, name):
+        #创建有序字典，按发现顺序保存字段名到字段偏移的映射
         mbrs = OrderedDict()
         st = None
+        #使用gdb api按名称查找类型 返回结构体类型对象
         st = gdb.lookup_type(name)
+        #生成映射
         self.dump_struct(st, fields=mbrs)
+        #额外保存结构体的字节大小
         mbrs["sizeof"] = st.sizeof
         return mbrs
 
@@ -64,27 +75,30 @@ class Offsets(gdb.Command):
         structs = OrderedDict()
 
         output = {}
-
+#info types用于列出调试符号表中的所有类型 并返回字符串
         names = gdb.execute("info types", to_string=True)
-
+#匹配关键字 struct 后面跟一个空格作为前缀  
         rx = re.compile("struct [a-zA-Z_][A-Za-z0-9_]*")
+        #在names中匹配所有以rx为前缀的子串
         structs = rx.findall(names)
-
+#获取每个结构体的偏移量
         for struct in structs:
             try:
                 output[struct] = self.get_fields(struct)
+                #捕获所有异常 并打印出来 
             except Exception as e:
                 print("Exception for [%s]. Will skip: " % struct, file=sys.stderr)
                 print(e, file=sys.stderr)
                 print("Will skip...", file=sys.stderr)
-
+#在gdb里面获取内核版本号 并返回给变量ver
         ver = gdb.execute("p linux_banner", to_string=True)
-
+#通过正则表达式匹配形式：major.minor.patch加后续的任意非空格字符
         rx = re.compile("[0-9]+\.[0-9]+\.[0-9]+[^ ]*")
+        #查找匹配项
         ver = rx.findall(ver)
 
         output["_KERNEL_VERSION_"] = ver[0] + "*"
-
+#以下都是通过gdb执行特定命令查找内核中的相关功能是否存在？
         try:
             vdso = gdb.execute("ptype vdso_image_64", to_string=True)
             output["__HAS_VDSO_IMAGE__"] = vdso.startswith("type = const struct vdso_image")
@@ -128,3 +142,4 @@ class Offsets(gdb.Command):
         return
 
 Offsets()
+    
