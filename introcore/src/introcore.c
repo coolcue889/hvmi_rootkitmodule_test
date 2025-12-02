@@ -241,6 +241,7 @@ IntInit(
     GlueInterface->GetSupportVersion                = IntGetSupportVersion;
     GlueInterface->SetLogLevel                      = IntSetLogLevel;
     GlueInterface->GetVersionString                 = IntGetVersionString;
+    GlueInterface->ExportRootkitBaselineT0          = IntExportRootkitBaselineT0;
 
     gSse42Supported = IsSse42Supported();
 

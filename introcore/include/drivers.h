@@ -108,6 +108,16 @@ IntDriverFindByPath(
     _In_ const WCHAR *Path
     );
 
+//
+// Generic driver list iteration (over gKernelDrivers).
+// Node parameter receives a KERNEL_DRIVER* casted to QWORD.
+//
+INTSTATUS
+IntDriverIterateDrivers(
+    _In_ PFUNC_IterateListCallback Callback,
+    _In_ QWORD Aux
+    );
+
 void
 IntDriverUninit(
     void

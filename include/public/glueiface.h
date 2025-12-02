@@ -2066,6 +2066,14 @@ typedef INTSTATUS
     _In_ void* GuestHandle
     );
 
+// Linux rootkit T0 baseline 导出: 供 integrator/daemon 生成 T0 基线文件使用。
+typedef INTSTATUS
+(*PFUNC_IntExportRootkitBaselineT0)(
+    _In_ void *GuestHandle,
+    _Out_writes_bytes_(BufferSize) INTRO_LIX_RK_T0_BASELINE *Baseline,
+    _In_ DWORD BufferSize
+    );
+
 ///
 /// @brief  Interface used for communicating between the introspection engine and the integrator.
 ///
@@ -2177,8 +2185,8 @@ typedef struct _GLUE_IFACE
 
     PFUNC_IntFlushEPTPermissions                FlushEPTPermissions;
 
-    void                                        *_I_H_Reserved2;
-    void                                        *_I_H_Reserved3;
+    // Linux rootkit T0 baseline 导出: 供 integrator/daemon 生成 T0 基线文件使用。
+    PFUNC_IntExportRootkitBaselineT0            ExportRootkitBaselineT0;
 
     //
     // following functions have semantics of hypervisor -> introspection library.

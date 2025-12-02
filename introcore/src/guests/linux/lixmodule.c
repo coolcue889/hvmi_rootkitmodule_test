@@ -41,6 +41,9 @@ typedef enum _MODULE_STATE
 
 #define LIX_MODULE_MAX_ITERATIONS   4096
 
+// 控制“Found the 'modules' list ...”日志只打印一次, 避免在重复扫描时刷屏。
+static BOOLEAN gLixModulesListLogged = FALSE;
+
 
 static INTSTATUS
 IntLixDrvValidate(
@@ -354,7 +357,11 @@ _next_ptr:
         if (found)
         {
             *Drivers = startGva + parsed * sizeof(QWORD);
-            LOG("[MODULE] Found the 'modules' list at 0x%016llx\n", *Drivers);
+            if (!gLixModulesListLogged)
+            {
+                LOG("[MODULE] Found the 'modules' list at 0x%016llx\n", *Drivers);
+                gLixModulesListLogged = TRUE;
+            }
             break;
         }
     }

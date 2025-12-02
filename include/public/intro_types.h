@@ -116,7 +116,9 @@ typedef enum _INTRO_EVENT_TYPE
     /// Sent for suspicious module loads alerts. See #EVENT_MODULE_LOAD_VIOLATION.
     introEventModuleLoadViolation,
     /// Sent for third party engines detections. See #EVENT_ENGINES_DETECTION_VIOLATION.
-    introEventEnginesDetectionViolation
+    introEventEnginesDetectionViolation,
+    //rootkit层警告
+    introEventRootkitViolation
 } INTRO_EVENT_TYPE;
 
 
@@ -782,7 +784,6 @@ typedef enum
     INTRO_MSR_READ = 1, ///< Read access.
     INTRO_MSR_WRITE = 2,///< Write access.
 } INTRO_MSR_ACCESS_TYPE;
-
 
 /// @brief  Violation header version.
 #define INTRO_VIOLATION_VERSION         1
@@ -2226,6 +2227,218 @@ typedef struct _AGENT_REM_EVENT
         } DisinfectionEvent;
     };
 } AGENT_REM_EVENT, *PAGENT_REM_EVENT;
+//
+// =====================================================================================================================
+//
+
+///
+/// @brief  rootkit events.
+///
+typedef enum _ROOTKIT_EVENT_TYPE
+{
+    rkEventHiddenProcess = 1,      // 进程 DKOM（P_slab 有，L_tasks/L_pid 无）
+    rkEventHiddenModule,           // 模块 DKOM
+    rkEventHiddenSocket,           // Socket DKOM
+    rkEventCredEscalation,         // 异常提权（commit_creds）
+    rkEventCredSuspiciousShare,    // 可疑 cred 共享（大量 task 共享 root cred）
+    rkEventAnchorTamper,           // 静态锚点被篡改（sys_call_table / MSR_LSTAR / IDT 等）
+    rkEventSuspiciousHook,         // 可疑 Hook（file_ops / netfilter / LSM / ftrace / kprobe）
+    rkEventGhostCode,              // VMA vs 页表下的幽灵代码段
+    rkEventOther                   // 备用/未知类型
+} ROOTKIT_EVENT_TYPE;
+
+
+typedef struct _ROOTKIT_OBJECT_INFO
+{
+    INTRO_OBJECT_TYPE   Type;      // 复用现有 introObjectTypeXXX
+
+    union
+    {
+        INTRO_PROCESS   Process;   // Type == introObjectTypeProcess
+        INTRO_MODULE    Module;    // Type == introObjectTypeModule
+        // 如有需要可以将 socket 相关信息放进来
+        struct
+        {
+            INTRO_NET_AF    Family;
+            DWORD           LocalIp4;
+            DWORD           RemoteIp4;
+            WORD            LocalPort;
+            WORD            RemotePort;
+        } Socket;                 // Type == introObjectTypeSocket / 自定义
+        // 其他对象（cred/vma 等）可以先不展开，在 Description 里写清楚
+    };
+} ROOTKIT_OBJECT_INFO;
+
+
+typedef struct _EVENT_ROOTKIT_VIOLATION
+{
+    INTRO_VIOLATION_HEADER  Header;     ///< 通用 alert 头，MitreID 填 idRootkit
+
+    ROOTKIT_EVENT_TYPE      EventType;  ///< 语义事件类型（隐藏进程 / 提权等）
+    DWORD                   Severity;   ///< 风险等级，1–100 或简单 1–5
+
+    // 规则相关信息：方便行为模块和可视化按规则聚合
+    CHAR                    RuleId[32];     ///< 内部规则 ID，例如 "RK-CRED-01"
+    CHAR                    RuleName[64];   ///< 可读规则名，例如 "cred_escalation_reptile_like"
+
+    // 受害者对象（被隐藏/被篡改/被提权的那个）
+    ROOTKIT_OBJECT_INFO     Victim;
+
+    // 行为来源（可疑模块/进程），如果能识别出来
+    ROOTKIT_OBJECT_INFO     Originator;
+
+    // 一个简短描述，方便直接打印日志或 UI 展示
+    CHAR                    Description[256];
+
+    // 可选的简化变化信息，例如旧 UID/GID 与新 UID/GID
+    struct
+    {
+        QWORD               OldValue;   ///< 含义由 EventType+RuleId 决定，例如旧 UID/GID 等
+        QWORD               NewValue;
+    } ChangeSummary;
+} EVENT_ROOTKIT_VIOLATION, *PEVENT_ROOTKIT_VIOLATION;
+
+
+//
+// =====================================================================================================================
+// 
+//
+// Linux rootkit T0 baseline export structure.
+//
+
+typedef struct _INTRO_LIX_RK_T0_BASELINE
+{
+    QWORD   Version;                    ///< 结构版本, 当前为 5
+
+    BOOLEAN KernelBaseValid;
+    QWORD   KernelBase;
+
+    BOOLEAN SyscallTableBaseValid;
+    QWORD   SyscallTableBase;
+
+    BOOLEAN SyscallTableHashValid;
+    DWORD   SyscallTableHash;
+
+    BOOLEAN MsrLstarValid;
+    QWORD   MsrLstar;
+
+    // modules 链表头: "modules" list_head 的 next 指针。
+    BOOLEAN ModulesHeadValid;
+    QWORD   ModulesHead;
+
+    // 进程链表头: init_task.tasks.next 指针。
+    BOOLEAN TasklistHeadValid;
+    QWORD   TasklistHead;
+
+    // 关键函数前缀哈希 (前若干字节)。
+    BOOLEAN FuncCommitCredsValid;
+    DWORD   FuncCommitCredsHash;
+
+    BOOLEAN FuncPrepareKernelCredValid;
+    DWORD   FuncPrepareKernelCredHash;
+
+    BOOLEAN FuncCopyCredsValid;
+    DWORD   FuncCopyCredsHash;
+
+    BOOLEAN FuncExitCredsValid;
+    DWORD   FuncExitCredsHash;
+
+    BOOLEAN FuncAuditAllocValid;
+    DWORD   FuncAuditAllocHash;
+
+    BOOLEAN FuncSysGetdents64Valid;
+    DWORD   FuncSysGetdents64Hash;
+
+    BOOLEAN FuncFilldirValid;
+    DWORD   FuncFilldirHash;
+
+    BOOLEAN FuncSysReadValid;
+    DWORD   FuncSysReadHash;
+
+    BOOLEAN FuncSysWriteValid;
+    DWORD   FuncSysWriteHash;
+
+    BOOLEAN FuncSysOpenValid;
+    DWORD   FuncSysOpenHash;
+
+    BOOLEAN FuncSysGetdentsValid;
+    DWORD   FuncSysGetdentsHash;
+
+    BOOLEAN FuncSysKillValid;
+    DWORD   FuncSysKillHash;
+
+    BOOLEAN FuncVfsReadValid;
+    DWORD   FuncVfsReadHash;
+
+    BOOLEAN FuncVfsWriteValid;
+    DWORD   FuncVfsWriteHash;
+
+    BOOLEAN FuncVfsStatxValid;
+    DWORD   FuncVfsStatxHash;
+
+    BOOLEAN FuncDLookupValid;
+    DWORD   FuncDLookupHash;
+
+    BOOLEAN FuncFillonedirValid;
+    DWORD   FuncFillonedirHash;
+
+    BOOLEAN FuncFilldir64Valid;
+    DWORD   FuncFilldir64Hash;
+
+    BOOLEAN FuncFindTaskByVpidValid;
+    DWORD   FuncFindTaskByVpidHash;
+
+    BOOLEAN FuncDoExitValid;
+    DWORD   FuncDoExitHash;
+
+    BOOLEAN FuncDoForkValid;
+    DWORD   FuncDoForkHash;
+
+    BOOLEAN FuncModuleAllocValid;
+    DWORD   FuncModuleAllocHash;
+
+    BOOLEAN FuncDoInitModuleValid;
+    DWORD   FuncDoInitModuleHash;
+
+    BOOLEAN FuncLoadModuleValid;
+    DWORD   FuncLoadModuleHash;
+
+    BOOLEAN FuncSysDeleteModuleValid;
+    DWORD   FuncSysDeleteModuleHash;
+
+    BOOLEAN FuncKallsymsLookupNameValid;
+    DWORD   FuncKallsymsLookupNameHash;
+
+    BOOLEAN FuncLoadElfBinaryValid;
+    DWORD   FuncLoadElfBinaryHash;
+
+    BOOLEAN FuncExt4ReaddirValid;
+    DWORD   FuncExt4ReaddirHash;
+
+    BOOLEAN FuncDcacheReaddirValid;
+    DWORD   FuncDcacheReaddirHash;
+
+    BOOLEAN FuncProcRootReaddirValid;
+    DWORD   FuncProcRootReaddirHash;
+
+    BOOLEAN FuncProcPidReaddirValid;
+    DWORD   FuncProcPidReaddirHash;
+
+    BOOLEAN FuncNextTgidValid;
+    DWORD   FuncNextTgidHash;
+
+    BOOLEAN FuncTcp4SeqShowValid;
+    DWORD   FuncTcp4SeqShowHash;
+
+    BOOLEAN FuncUdp4SeqShowValid;
+    DWORD   FuncUdp4SeqShowHash;
+
+    BOOLEAN FuncIpRcvValid;
+    DWORD   FuncIpRcvHash;
+
+    BOOLEAN FuncInetIoctlValid;
+    DWORD   FuncInetIoctlHash;
+} INTRO_LIX_RK_T0_BASELINE, *PINTRO_LIX_RK_T0_BASELINE;
 
 
 //

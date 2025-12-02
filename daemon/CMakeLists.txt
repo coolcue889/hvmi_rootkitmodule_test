@@ -46,6 +46,7 @@ add_executable(${CMAKE_PROJECT_NAME})
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 	${PROJECT_SOURCE_DIR}/include
+	${PROJECT_SOURCE_DIR}/../include
 	${${CMAKE_PROJECT_NAME}_BINARY_DIR}
 	${BDVMI_INCLUDE_DIRS}
 	${INTROCORE_INCLUDE_DIRS}
@@ -59,6 +60,7 @@ target_sources(${CMAKE_PROJECT_NAME}
 	src/hvmisettings.cpp
 	src/hvmitooltask.cpp
 	src/introcoremanager.cpp
+	src/rootkitanalyzer.cpp
 	src/main.cpp
 	)
 

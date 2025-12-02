@@ -62,6 +62,10 @@ set(introcore_sources
   src/guests/instrument/rtlpvirtualunwind.c
   src/guests/instrument/swapgs.c
   src/guests/instrument/vecore.c
+  src/guests/linux/lixrootkit.c
+  src/guests/linux/lixrk_baseline.c
+  src/guests/linux/lixrk_views.c
+  src/guests/linux/lixrk_detector.c
   src/guests/linux/lixagent.c
   src/guests/linux/lixagent_ondemand.c
   src/guests/linux/lixaghnd.c
@@ -135,4 +139,3 @@ target_sources(${CMAKE_PROJECT_NAME}
   PRIVATE
   ${introcore_sources}
 )
-

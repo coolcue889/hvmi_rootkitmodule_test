@@ -18,6 +18,7 @@
 #include "lixfiles.h"
 #include "lixksym.h"
 #include "memcloak.h"
+#include "lixrootkit.h"
 
 #include "linux/agents/agents_content.h"
 #include "detours_hypercall.h"
@@ -1666,6 +1667,18 @@ IntLixGuestInit(
 
     gGuest.GuestInitialized = TRUE;
 
+    // Initialize the Linux rootkit monitoring subsystem. For now we only
+    // log that initialization completed; further setup will be added
+    // incrementally inside IntLixRootkitInit.
+    //初始化rootkit监控子系统
+    status = IntLixRootkitInit();
+    if (!INT_SUCCESS(status))
+    {
+        ERROR("[ERROR] IntLixRootkitInit failed: 0x%08x\n", status);
+        // We deliberately do not fail guest initialization if the
+        // rootkit monitoring subsystem cannot start.
+    }
+
     return INT_STATUS_SUCCESS;
 }
 
@@ -1686,6 +1699,9 @@ IntLixGuestUninit(
     {
         return;
     }
+
+    // Tear down the Linux rootkit monitoring subsystem.
+    IntLixRootkitUninit();
 
     IntLixVdsoUnprotect();
 
@@ -2834,4 +2850,3 @@ IntGetVersionStringLinux(
 
     return INT_STATUS_SUCCESS;
 }
-

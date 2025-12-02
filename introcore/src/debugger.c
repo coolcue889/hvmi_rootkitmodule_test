@@ -23,6 +23,7 @@
 #include "winpfn.h"
 #include "winprocesshp.h"
 #include "lixksym.h"
+#include "lixrk_baseline.h"
 
 BOOLEAN gFailAllocs = FALSE;
 BOOLEAN gInsideDebugger = FALSE;
@@ -42,6 +43,213 @@ typedef void (*PFUNC_DebuggerFunctionArgs)(
 typedef void (*PFUNC_DebuggerFunctionNoArgs)(
     void
     );
+
+
+//
+// Rootkit baseline (Linux) – helpers for debugger commands.
+//
+static INTSTATUS
+DbgLixRkBaselineEnumDiffCallback(
+    _In_ const LIX_RK_ANCHOR_DIFF *Diff,
+    _In_opt_ void *Context
+    )
+{
+    UNREFERENCED_PARAMETER(Context);
+
+    const char *stateStr = "pending";
+
+    switch (Diff->State)
+    {
+    case lixRkDiffApproved:
+        stateStr = "approved";
+        break;
+    case lixRkDiffRejected:
+        stateStr = "rejected";
+        break;
+    case lixRkDiffPending:
+    default:
+        stateStr = "pending";
+        break;
+    }
+
+    LOG("[LIX-RK-BL] id=%llu ts=%llu anchor=%s old=0x%016llx new=0x%016llx state=%s\n",
+        Diff->Id,
+        Diff->Timestamp,
+        Diff->AnchorName,
+        Diff->OldValue,
+        Diff->NewValue,
+        stateStr);
+
+    return INT_STATUS_SUCCESS;
+}
+
+
+static void
+DbgLixRkBaselineListDiffs(
+    void
+    )
+{
+    DWORD count = 0;
+    INTSTATUS status = IntLixRkBaselineGetDiffCount(&count);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineGetDiffCount failed: 0x%08x\n", status);
+        return;
+    }
+
+    LOG("[LIX-RK-BL] total diffs recorded (including evicted): %u\n", count);
+
+    status = IntLixRkBaselineEnumDiffs(DbgLixRkBaselineEnumDiffCallback, NULL);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineEnumDiffs failed: 0x%08x\n", status);
+    }
+}
+
+
+static void
+DbgLixRkBaselineMergeAnchor(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 3 || NULL == Argv[1] || NULL == Argv[2])
+    {
+        LOG("Usage: !rk_bl_merge <anchor_name> <new_value_hex>\n");
+        return;
+    }
+
+    const char *anchor = Argv[1];
+    const char *valStr = Argv[2];
+
+    // 支持 0x 前缀, 也支持纯 16 进制。
+    if (0 == strncmp(valStr, "0x", 2) || 0 == strncmp(valStr, "0X", 2))
+    {
+        valStr += 2;
+    }
+
+    QWORD newValue = 0;
+
+    // 简单的 16 进制解析; 失败时给出提示。
+    {
+        char *endp = NULL;
+        newValue = strtoull(valStr, &endp, 16);
+        if (NULL == endp || *endp != '\0')
+        {
+            LOG("[LIX-RK-BL] Invalid hex value: %s\n", Argv[2]);
+            return;
+        }
+    }
+
+    INTSTATUS status = IntLixRkBaselineUpdateAnchor(anchor, newValue);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineUpdateAnchor('%s', 0x%016llx) failed: 0x%08x\n",
+            anchor, newValue, status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Baseline updated: anchor=%s new=0x%016llx\n",
+            anchor, newValue);
+    }
+}
+
+
+static void
+DbgLixRkBaselineSetDiffState(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 3 || NULL == Argv[1] || NULL == Argv[2])
+    {
+        LOG("Usage: !rk_bl_set_state <diff_id> <pending|approved|rejected>\n");
+        return;
+    }
+
+    const char *idStr    = Argv[1];
+    const char *stateStr = Argv[2];
+
+    QWORD diffId = 0;
+
+    // 支持十进制或带/不带 0x 前缀的 16 进制 Id。
+    {
+        char *endp = NULL;
+        diffId = strtoull(idStr, &endp, 0);
+        if (NULL == endp || *endp != '\0')
+        {
+            LOG("[LIX-RK-BL] Invalid diff id: %s\n", idStr);
+            return;
+        }
+    }
+
+    LIX_RK_ANCHOR_DIFF_STATE state;
+
+    if (0 == strcmp(stateStr, "pending"))
+    {
+        state = lixRkDiffPending;
+    }
+    else if (0 == strcmp(stateStr, "approved"))
+    {
+        state = lixRkDiffApproved;
+    }
+    else if (0 == strcmp(stateStr, "rejected"))
+    {
+        state = lixRkDiffRejected;
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Invalid state '%s' (expected pending|approved|rejected)\n",
+            stateStr);
+        return;
+    }
+
+    INTSTATUS status = IntLixRkBaselineSetDiffState(diffId, state);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineSetDiffState(id=%llu, state=%s) failed: 0x%08x\n",
+            diffId, stateStr, status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Diff state updated: id=%llu state=%s\n",
+            diffId, stateStr);
+    }
+}
+
+static void
+DbgLixRkBaselineRunCheck(
+    void
+    )
+{
+    INTSTATUS status = IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourcePeriodic, NULL);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineCheckAnchorsSource(periodic) failed: 0x%08x\n", status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Baseline check completed.\n");
+    }
+}
+
+
+static void
+DbgLixRkBaselineDisableAnchors(
+    void
+    )
+{
+    IntLixRkBaselineSetEnabled(FALSE);
+}
+
+
+static void
+DbgLixRkBaselineEnableAnchors(
+    void
+    )
+{
+    IntLixRkBaselineSetEnabled(TRUE);
+}
 
 
 static INTSTATUS
@@ -2812,6 +3020,38 @@ static DEBUGGER_COMMAND gDbgCommands[] =
         .Command = "!swapgsmit",
         .Help = "mitigate SWAPGS",
         .FunctionArgs = DbgMitigateSwapgs,
+    },
+    {
+        .Command = "!rk_bl_list",
+        .Help = "list Linux rootkit baseline anchor diffs (Tn)",
+        .FunctionNoArgs = DbgLixRkBaselineListDiffs,
+    },
+    {
+        .Command = "!rk_bl_check",
+        .Help = "run a Linux rootkit baseline integrity check immediately",
+        .FunctionNoArgs = DbgLixRkBaselineRunCheck,
+    },
+    {
+        .Command = "!rk_bl_merge",
+        .Help = "merge a Linux anchor into baseline: !rk_bl_merge <anchor_name> <new_value_hex>",
+        .Parameters = "anchor: string; new_value: uint64 (hex)",
+        .FunctionArgs = DbgLixRkBaselineMergeAnchor,
+    },
+    {
+        .Command = "!rk_bl_set_state",
+        .Help = "set Linux baseline diff state: !rk_bl_set_state <diff_id> <pending|approved|rejected>",
+        .Parameters = "diff_id: uint64; state: string",
+        .FunctionArgs = DbgLixRkBaselineSetDiffState,
+    },
+    {
+        .Command = "!rk_bl_disable",
+        .Help = "disable Linux static anchor checks (T0 baseline comparisons)",
+        .FunctionNoArgs = DbgLixRkBaselineDisableAnchors,
+    },
+    {
+        .Command = "!rk_bl_enable",
+        .Help = "enable Linux static anchor checks (T0 baseline comparisons)",
+        .FunctionNoArgs = DbgLixRkBaselineEnableAnchors,
     },
 
 

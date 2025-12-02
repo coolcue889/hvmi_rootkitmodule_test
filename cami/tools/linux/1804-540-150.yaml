@@ -149,6 +149,9 @@ fields: !opaque_structures
             Running: 0x0002
             FilePathOffset: 0x0010
             SignalNrThreadsOffset: 0x0008
+            RqCfsOffset: 0x0100
+            CfsRqTasksTimelineOffset: 0x0038
+            CfsRqCurrOffset: 0x0048
 hooks:
     - !intro_update_lix_hook
         name: commit_creds

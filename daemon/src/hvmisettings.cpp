@@ -115,7 +115,8 @@ void HvmiSettings::reset()
 	logUnprotectedProcesses_ = false;
 	throttle_                = false;
 	useScanEngines_          = false;
-	debugPipes_              = false;
+	// 启用 debugPipes, 这样 debug FIFO 和相关 CLI 命令默认可用。
+	debugPipes_              = true;
 	internalFeedback_        = false;
 	useAltp2m_               = true;
 	disableQueryHeap_        = false;

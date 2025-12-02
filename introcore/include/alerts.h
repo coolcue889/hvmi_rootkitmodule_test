@@ -31,6 +31,7 @@ typedef union _GENERIC_ALERT
     EVENT_PROCESS_CREATION_VIOLATION    ProcessCreation;
     EVENT_MODULE_LOAD_VIOLATION         ModuleLoad;
     EVENT_ENGINES_DETECTION_VIOLATION   EngineDetection;
+    EVENT_ROOTKIT_VIOLATION             Rootkit;        ///< 高层 rootkit 行为事件
 } GENERIC_ALERT;
 
 extern GENERIC_ALERT gAlert;

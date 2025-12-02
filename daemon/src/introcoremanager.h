@@ -59,6 +59,7 @@ class IntrocoreManager {
 			EVENT_PROCESS_CREATION_VIOLATION  processCreationViolation;
 			EVENT_MODULE_LOAD_VIOLATION       moduleLoadViolation;
 			EVENT_ENGINES_DETECTION_VIOLATION enginesDetectionViolation;
+			EVENT_ROOTKIT_VIOLATION           rootkitViolation;
 		} event;
 	};
 
@@ -381,6 +382,8 @@ private:
 	void processAgentKillerEvent( const PEVENT_AGENT_EVENT info );
 
 	void processCustomAgentEvent( const PEVENT_AGENT_EVENT info );
+
+	void processRootkitEvent( const PEVENT_ROOTKIT_VIOLATION info, const std::string &eventUUID );
 
 	bool mapLiveUpdateFile( const std::string &filename, PBYTE &bytes, DWORD &size );
 

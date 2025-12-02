@@ -616,9 +616,24 @@ bindings = [
                 "IntroName": "SignalNrThreadsOffset",
                 "Chain": [("struct signal_struct", "nr_threads")]
             },
+            {
+                # struct rq::cfs
+                "IntroName": "RqCfsOffset",
+                "Chain": [("struct rq", "cfs")]
+            },
+            {
+                # struct cfs_rq::tasks_timeline
+                "IntroName": "CfsRqTasksTimelineOffset",
+                "Chain": [("struct cfs_rq", "tasks_timeline")]
+            },
+            {
+                # struct cfs_rq::curr
+                "IntroName": "CfsRqCurrOffset",
+                "Chain": [("struct cfs_rq", "curr")]
+            },
 
         ]
-    },
+	},
 ]
 
 def get_bit_pos(input_dict, structure, bit):

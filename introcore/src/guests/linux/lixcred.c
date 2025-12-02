@@ -11,6 +11,7 @@
 #include "lixprocess.h"
 #include "lixstack.h"
 #include "kernvm.h"
+#include "lixrootkit.h"
 
 
 ///
@@ -756,6 +757,16 @@ IntLixCommitCredsHandle(
         ERROR("[ERROR] IntLixCredAdd failed for %s (%d 0x%llx). Status: 0x%08x\n",
               pTask->Comm, pTask->Pid, pTask->Gva, status);
     }
+
+    // Notify the Linux rootkit monitoring subsystem about this
+    // credentials change. This allows the new module to perform its
+    // own analysis (for example, detecting Reptile-like privilege
+    // escalations) without altering the existing lixcred logic.
+    // 通知 rootkit 模块：发生了一次 commit_creds
+    IntLixRootkitOnCommitCreds(pTask->Gva,
+                               (pTask->Creds != NULL) ? pTask->Creds->Gva : 0,
+                               gVcpu->Regs.R9,
+                               gVcpu->Regs.Rip);
 
     IntLixCredRemove(&pTask->Creds);
     pTask->Creds = newCreds;

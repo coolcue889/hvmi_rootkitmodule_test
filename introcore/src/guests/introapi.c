@@ -8,6 +8,7 @@
 #include "deployer.h"
 #include "gpacache.h"
 #include "guests.h"
+#include "lixrk_baseline.h"
 #include "kernvm.h"
 #include "ptfilter.h"
 #include "update_exceptions.h"
@@ -1248,6 +1249,186 @@ IntGetSupportVersion(
     gEventId++;
 
     status = IntCamiGetVersion(MajorVersion, MinorVersion, BuildNumber);
+
+release_and_exit:
+    IntSpinLockRelease(gLock);
+
+    return status;
+}
+
+
+INTSTATUS
+IntExportRootkitBaselineT0(
+    _In_ void *GuestHandle,
+    _Out_writes_bytes_(BufferSize) INTRO_LIX_RK_T0_BASELINE *Baseline,
+    _In_ DWORD BufferSize
+    )
+///
+/// @brief  Export current Linux rootkit T0 baseline anchors.
+///
+/// See PFUNC_IntExportRootkitBaselineT0 for details.
+///
+/// @retval     #INT_STATUS_SUCCESS in case of success.
+///
+{
+    INTSTATUS status;
+
+    if (NULL == GuestHandle)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    if (NULL == Baseline)
+    {
+        return INT_STATUS_INVALID_PARAMETER_2;
+    }
+
+    if (BufferSize < sizeof(*Baseline))
+    {
+        return INT_STATUS_INVALID_PARAMETER_3;
+    }
+
+    IntSpinLockAcquire(gLock);
+
+    if (!gGuest.Initialized)
+    {
+        ERROR("[ERROR] Introspection is not initialized!\n");
+        status = INT_STATUS_NOT_INITIALIZED;
+        goto release_and_exit;
+    }
+
+    if (gGuest.OSType != introGuestLinux)
+    {
+        status = INT_STATUS_NOT_SUPPORTED;
+        goto release_and_exit;
+    }
+
+    if (gGuest.EnterHibernate)
+    {
+        status = INT_STATUS_POWER_STATE_BLOCK;
+        goto release_and_exit;
+    }
+
+    gEventId++;
+
+    //
+    // 当通过 rk_save_t0 显式请求导出 T0 基线时, 在当前快照上捕获一次完整 T0。
+    // 这只在管理员主动创建基线时执行, 不在每次 introspection 启动时自动重建,
+    // 以避免在未知状态下“默默更新”基线。
+    //
+    status = IntLixRkBaselineCaptureT0();
+    if (!INT_SUCCESS(status))
+    {
+        goto release_and_exit;
+    }
+
+    LIX_RK_T0_EXPORT localExport;
+    memzero(&localExport, sizeof(localExport));
+
+    status = IntLixRkBaselineExportT0(&localExport);
+    if (!INT_SUCCESS(status))
+    {
+        goto release_and_exit;
+    }
+
+    memzero(Baseline, sizeof(*Baseline));
+
+    Baseline->Version               = 5;
+    Baseline->KernelBaseValid       = localExport.KernelBaseValid;
+    Baseline->KernelBase            = localExport.KernelBase;
+    Baseline->SyscallTableBaseValid = localExport.SyscallTableBaseValid;
+    Baseline->SyscallTableBase      = localExport.SyscallTableBase;
+    Baseline->SyscallTableHashValid = localExport.SyscallTableHashValid;
+    Baseline->SyscallTableHash      = localExport.SyscallTableHash;
+    Baseline->MsrLstarValid         = localExport.MsrLstarValid;
+    Baseline->MsrLstar              = localExport.MsrLstar;
+
+    Baseline->ModulesHeadValid      = localExport.ModulesHeadValid;
+    Baseline->ModulesHead           = localExport.ModulesHead;
+
+    Baseline->TasklistHeadValid     = localExport.TasklistHeadValid;
+    Baseline->TasklistHead          = localExport.TasklistHead;
+
+    Baseline->FuncCommitCredsValid       = localExport.FuncCommitCredsValid;
+    Baseline->FuncCommitCredsHash        = localExport.FuncCommitCredsHash;
+    Baseline->FuncPrepareKernelCredValid = localExport.FuncPrepareKernelCredValid;
+    Baseline->FuncPrepareKernelCredHash  = localExport.FuncPrepareKernelCredHash;
+    Baseline->FuncSysGetdents64Valid     = localExport.FuncSysGetdents64Valid;
+    Baseline->FuncSysGetdents64Hash      = localExport.FuncSysGetdents64Hash;
+    Baseline->FuncFilldirValid           = localExport.FuncFilldirValid;
+    Baseline->FuncFilldirHash            = localExport.FuncFilldirHash;
+
+    Baseline->FuncSysReadValid           = localExport.FuncSysReadValid;
+    Baseline->FuncSysReadHash            = localExport.FuncSysReadHash;
+    Baseline->FuncSysWriteValid          = localExport.FuncSysWriteValid;
+    Baseline->FuncSysWriteHash           = localExport.FuncSysWriteHash;
+    Baseline->FuncSysOpenValid           = localExport.FuncSysOpenValid;
+    Baseline->FuncSysOpenHash            = localExport.FuncSysOpenHash;
+    Baseline->FuncSysGetdentsValid       = localExport.FuncSysGetdentsValid;
+    Baseline->FuncSysGetdentsHash        = localExport.FuncSysGetdentsHash;
+    Baseline->FuncSysKillValid           = localExport.FuncSysKillValid;
+    Baseline->FuncSysKillHash            = localExport.FuncSysKillHash;
+
+    Baseline->FuncVfsReadValid           = localExport.FuncVfsReadValid;
+    Baseline->FuncVfsReadHash            = localExport.FuncVfsReadHash;
+    Baseline->FuncVfsWriteValid          = localExport.FuncVfsWriteValid;
+    Baseline->FuncVfsWriteHash           = localExport.FuncVfsWriteHash;
+    Baseline->FuncVfsStatxValid          = localExport.FuncVfsStatxValid;
+    Baseline->FuncVfsStatxHash           = localExport.FuncVfsStatxHash;
+    Baseline->FuncDLookupValid           = localExport.FuncDLookupValid;
+    Baseline->FuncDLookupHash            = localExport.FuncDLookupHash;
+
+    Baseline->FuncFindTaskByVpidValid    = localExport.FuncFindTaskByVpidValid;
+    Baseline->FuncFindTaskByVpidHash     = localExport.FuncFindTaskByVpidHash;
+    Baseline->FuncDoExitValid            = localExport.FuncDoExitValid;
+    Baseline->FuncDoExitHash             = localExport.FuncDoExitHash;
+    Baseline->FuncDoForkValid            = localExport.FuncDoForkValid;
+    Baseline->FuncDoForkHash             = localExport.FuncDoForkHash;
+
+    Baseline->FuncModuleAllocValid       = localExport.FuncModuleAllocValid;
+    Baseline->FuncModuleAllocHash        = localExport.FuncModuleAllocHash;
+    Baseline->FuncDoInitModuleValid      = localExport.FuncDoInitModuleValid;
+    Baseline->FuncDoInitModuleHash       = localExport.FuncDoInitModuleHash;
+    Baseline->FuncLoadModuleValid        = localExport.FuncLoadModuleValid;
+    Baseline->FuncLoadModuleHash         = localExport.FuncLoadModuleHash;
+    Baseline->FuncSysDeleteModuleValid   = localExport.FuncSysDeleteModuleValid;
+    Baseline->FuncSysDeleteModuleHash    = localExport.FuncSysDeleteModuleHash;
+    Baseline->FuncKallsymsLookupNameValid= localExport.FuncKallsymsLookupNameValid;
+    Baseline->FuncKallsymsLookupNameHash = localExport.FuncKallsymsLookupNameHash;
+    Baseline->FuncLoadElfBinaryValid     = localExport.FuncLoadElfBinaryValid;
+    Baseline->FuncLoadElfBinaryHash      = localExport.FuncLoadElfBinaryHash;
+
+    Baseline->FuncCopyCredsValid         = localExport.FuncCopyCredsValid;
+    Baseline->FuncCopyCredsHash          = localExport.FuncCopyCredsHash;
+    Baseline->FuncExitCredsValid         = localExport.FuncExitCredsValid;
+    Baseline->FuncExitCredsHash          = localExport.FuncExitCredsHash;
+    Baseline->FuncAuditAllocValid        = localExport.FuncAuditAllocValid;
+    Baseline->FuncAuditAllocHash         = localExport.FuncAuditAllocHash;
+
+    Baseline->FuncFillonedirValid        = localExport.FuncFillonedirValid;
+    Baseline->FuncFillonedirHash         = localExport.FuncFillonedirHash;
+    Baseline->FuncFilldir64Valid         = localExport.FuncFilldir64Valid;
+    Baseline->FuncFilldir64Hash          = localExport.FuncFilldir64Hash;
+
+    Baseline->FuncExt4ReaddirValid       = localExport.FuncExt4ReaddirValid;
+    Baseline->FuncExt4ReaddirHash        = localExport.FuncExt4ReaddirHash;
+    Baseline->FuncDcacheReaddirValid     = localExport.FuncDcacheReaddirValid;
+    Baseline->FuncDcacheReaddirHash      = localExport.FuncDcacheReaddirHash;
+    Baseline->FuncProcRootReaddirValid   = localExport.FuncProcRootReaddirValid;
+    Baseline->FuncProcRootReaddirHash    = localExport.FuncProcRootReaddirHash;
+    Baseline->FuncProcPidReaddirValid    = localExport.FuncProcPidReaddirValid;
+    Baseline->FuncProcPidReaddirHash     = localExport.FuncProcPidReaddirHash;
+
+    Baseline->FuncNextTgidValid          = localExport.FuncNextTgidValid;
+    Baseline->FuncNextTgidHash           = localExport.FuncNextTgidHash;
+    Baseline->FuncTcp4SeqShowValid       = localExport.FuncTcp4SeqShowValid;
+    Baseline->FuncTcp4SeqShowHash        = localExport.FuncTcp4SeqShowHash;
+    Baseline->FuncUdp4SeqShowValid       = localExport.FuncUdp4SeqShowValid;
+    Baseline->FuncUdp4SeqShowHash        = localExport.FuncUdp4SeqShowHash;
+    Baseline->FuncIpRcvValid             = localExport.FuncIpRcvValid;
+    Baseline->FuncIpRcvHash              = localExport.FuncIpRcvHash;
+    Baseline->FuncInetIoctlValid         = localExport.FuncInetIoctlValid;
+    Baseline->FuncInetIoctlHash          = localExport.FuncInetIoctlHash;
 
 release_and_exit:
     IntSpinLockRelease(gLock);

@@ -199,6 +199,9 @@ lix_fields:
             - Running
             - FilePathOffset
             - SignalNrThreadsOffset
+            - RqCfsOffset
+            - CfsRqTasksTimelineOffset
+            - CfsRqCurrOffset
 
 
 win_km_fields:

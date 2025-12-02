@@ -160,6 +160,14 @@ IntGetSupportVersion(
 
 
 INTSTATUS
+IntExportRootkitBaselineT0(
+    _In_ void *GuestHandle,
+    _Out_writes_bytes_(BufferSize) INTRO_LIX_RK_T0_BASELINE *Baseline,
+    _In_ DWORD BufferSize
+    );
+
+
+INTSTATUS
 IntAddExceptionFromAlert(
     _In_ void *GuestHandle,
     _In_ const void *Event,

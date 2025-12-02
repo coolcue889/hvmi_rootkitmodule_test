@@ -21,6 +21,7 @@
 #include "exceptions.h"
 #include "wincmdline.h"
 #include "lixcmdline.h"
+#include "lixrootkit.h"
 #include "scan_engines.h"
 #include "wintoken.h"
 #include "winsecdesc.h"
@@ -366,6 +367,19 @@ IntHandleMemAccess(
     if (NULL == gHooks)
     {
         return INT_STATUS_NOT_INITIALIZED;
+    }
+
+    //
+    // 如果没有任何访问类型标志 (既不是执行也不是读/写), 直接视为“无回调处理”的访问。
+    // 这种情况在某些边缘解码路径下会出现, 之前会在下面走到 AccessType 分支并返回
+    // INT_STATUS_INVALID_PARAMETER_8, 从而在上层产生大量无意义的错误日志。
+    //
+    if (0 == AccessType)
+    {
+        *CallbackFound = FALSE;
+        *PageHooked = FALSE;
+        *Action = introGuestAllowed;
+        return INT_STATUS_SUCCESS;
     }
 
     gVcpu->Gpa = PhysicalAddress;
@@ -2487,6 +2501,12 @@ IntHandleTimer(
             if (!INT_SUCCESS(status))
             {
                 ERROR("[ERROR] IntWinSudCheckIntegrity failed: 0x%08x\n", status);
+            }
+
+            // Linux rootkit periodic checks (baseline / cross‑view).
+            if (gGuest.OSType == introGuestLinux)
+            {
+                IntLixRootkitPeriodicCheck();
             }
 
         }

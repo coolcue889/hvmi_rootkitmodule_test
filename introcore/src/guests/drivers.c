@@ -42,6 +42,42 @@ static DRIVER_EXPORT_CACHE gDriverExportCache = {0};
 
 
 INTSTATUS
+IntDriverIterateDrivers(
+    _In_ PFUNC_IterateListCallback Callback,
+    _In_ QWORD Aux
+    )
+///
+/// @brief  Iterate the gKernelDrivers list and call a callback for each driver.
+///
+/// @param[in] Callback The callback that will be invoked for each driver; the Node
+///                     argument will receive a KERNEL_DRIVER* casted to QWORD.
+/// @param[in] Aux      Auxiliary parameter passed through to the callback.
+///
+/// @retval #INT_STATUS_SUCCESS             On success.
+/// @retval #INT_STATUS_INVALID_PARAMETER_1 If an invalid callback is supplied.
+///
+{
+    if (NULL == Callback)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    // for_each_driver 宏自己声明并管理 pDriver 变量, 不需要显式声明。
+    for_each_driver(pDriver)
+    {
+        INTSTATUS status = Callback((QWORD)pDriver, Aux);
+        if (!INT_SUCCESS(status))
+        {
+            // For now, propagate the first error to the caller.
+            return status;
+        }
+    }
+
+    return INT_STATUS_SUCCESS;
+}
+
+
+INTSTATUS
 IntDriverLoadHandler(
     _In_ void const *Detour
     )

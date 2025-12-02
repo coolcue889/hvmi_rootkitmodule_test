@@ -6,6 +6,7 @@
 #include "alerts.h"
 #include "guests.h"
 #include "hook_msr.h"
+#include "lixrk_baseline.h"
 
 
 static BOOLEAN gMsrHookSet;     ///< True if the SYSCALL/SYSENTER MSRs are protected.
@@ -210,6 +211,18 @@ IntLixMsrHandleWrite(
     }
 
     IntPolicyCoreForceBetaIfNeeded(INTRO_OPT_PROT_KM_MSR_SYSCALL, Action);
+
+    //
+    // 对 IA32_LSTAR 的写入做“事件驱动”的锚点检查:
+    //  - 在 Linux guest 下, 每次 LSTAR 发生变化时立即调用一次锚点检查,
+    //    不再完全依赖周期性轮询。
+    //  - 同时, 将 exceptions 引擎解析出的 Originator 模块传递给锚点检查,
+    //    便于在 AnchorTamper 事件中抄录为 Originator.Module。
+    //
+    if (Msr == IG_IA32_LSTAR && gGuest.OSType == introGuestLinux)
+    {
+        IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourceLstarMsr, originator.Original.Driver);
+    }
 
     return INT_STATUS_SUCCESS;
 }
