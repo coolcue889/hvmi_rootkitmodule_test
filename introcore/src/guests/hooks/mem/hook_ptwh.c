@@ -91,49 +91,51 @@ IntHookPtwEmulateWrite(
     status = IntDecEmulatePTWrite(&newValue);
     if (!INT_SUCCESS(status))
     {
-        // Fallback - use the bigger, slower decoder, which will not emulate the access.
-        PBYTE p = (PBYTE)&oldValue + byteOffs;
+        //
+        // Fallback: use the generic decoder to get the value that will be written.
+        // NOTE: This fallback will NOT emulate the access; the hypervisor will still execute/single-step it.
+        //
         INTSTATUS status2;
-
-        ERROR("[ERROR] IntDecEmulatePTWrite failed: 0x%08x\n", status);
-
-        // Check for MOVNTI [rcx], *.
-        if (instrux->Instruction == ND_INS_MOVNTI && instrux->Operands[0].Info.Memory.Base == NDR_RCX)
-        {
-            IntDumpArchRegs(&gVcpu->Regs);
-
-            LOG("Dumping memory pointed by RCX:\n");
-            IntDumpGva(gVcpu->Regs.Rcx & PAGE_MASK, 0x1000, gVcpu->Regs.Cr3);
-
-            LOG("Dumping memory pointed by RDX:\n");
-            IntDumpGva(gVcpu->Regs.Rdx & PAGE_MASK, 0x1000, gVcpu->Regs.Cr3);
-
-            // Dump the PTS hooks state.
-            IntHookPtsDump();
-        }
-
-        IntEnterDebugger();
+        PBYTE p = (PBYTE)&oldValue + byteOffs;
 
         status2 = IntDecGetWrittenValueFromInstruction(instrux, regs, p, &writtenValue);
         if (!INT_SUCCESS(status2))
         {
-            ERROR("[ERROR] IntDecEmulatePTWrite failed with 0x%08x, "
-                  "IntDecGetWrittenValueFromInstruction failed with 0x%08x\n", status, status2);
-            goto cleanup_and_exit;
+            //
+            // If we can't decode the write, treat it as a no-op for PTS purposes.
+            // This can happen for hardware-set A/D bits or for unsupported encodings; we must not crash the guest.
+            //
+            static DWORD sEmuFailCount = 0;
+            sEmuFailCount++;
+
+            if (sEmuFailCount <= 5 || 0 == (sEmuFailCount & 0x3ff))
+            {
+                WARNING("[WARNING] IntDecEmulatePTWrite failed: 0x%08x (RIP 0x%016llx, '%s'); "
+                        "fallback decode failed: 0x%08x; treating as no-op PT write (count=%u)\n",
+                        status, regs->Rip, instrux->Mnemonic, status2, sEmuFailCount);
+            }
+
+            newValue = oldValue;
+            writeSize = (DWORD)entrySize;
+        }
+        else
+        {
+            newValue = writtenValue.Value.QwordValues[0];
+            writeSize = writtenValue.Size;
         }
 
-        newValue = writtenValue.Value.QwordValues[0];
-        writeSize = writtenValue.Size;
+        gVcpu->PtEmuBuffer.Emulated = FALSE;
     }
     else
     {
+        // Fast path decode succeeded: the PT write has been emulated in-place.
         gVcpu->PtEmuBuffer.Emulated = TRUE;
     }
 
-    gVcpu->PtEmuBuffer.Valid = TRUE;
+    gVcpu->PtEmuBuffer.Valid   = TRUE;
     gVcpu->PtEmuBuffer.Partial = entrySize > writeSize;
-    gVcpu->PtEmuBuffer.Old = oldValue;
-    gVcpu->PtEmuBuffer.New = newValue;
+    gVcpu->PtEmuBuffer.Old     = oldValue;
+    gVcpu->PtEmuBuffer.New     = newValue;
 
     status = INT_STATUS_SUCCESS;
 

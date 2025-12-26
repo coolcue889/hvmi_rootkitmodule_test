@@ -5,6 +5,7 @@
 #include "dtr_protection.h"
 #include "alerts.h"
 #include "guests.h"
+#include "lixrk_baseline.h"    // IntLixRkBaselineCheckAnchorsSource / IsEnabled for Linux
 #include "hook_dtr.h"
 #include "introcpu.h"
 #include "winidt.h"
@@ -199,6 +200,37 @@ IntDtrHandleWrite(
     }
 
     IntPolicyCoreForceBetaIfNeeded(IntDtrGetProtOption(type), Action);
+
+    //
+    // 将 GDTR 写事件纳入 Rootkit 基线体系:
+    //
+    //  - IDTR/GDTR 写本身已经通过 DTR 事件/策略控制提供了足够灵活的阻断/放行能力;
+    //  - 为了在 rootkit 子系统中也能看到与 GDT 相关的锚点偏移 (例如 gdt_kernel_cs),
+    //    这里在 DTR 处理完成后触发一次锚点检查:
+    //      * 仅在 Linux 来宾上执行;
+    //      * 仅在写入的是 GDTR 时触发;
+    //      * 将异常引擎解析出的 Originator.Driver 作为可疑模块 hint 传给 baseline。
+    //
+    if (introGuestLinux == gGuest.OSType &&
+        introObjectTypeGdtr == type &&
+        IntLixRkBaselineIsEnabled())
+    {
+        const KERNEL_DRIVER *drvHint = originator.Original.Driver;
+
+        if (NULL == drvHint)
+        {
+            drvHint = originator.Return.Driver;
+        }
+
+        INTRO_CPUCTX cpuCtx;
+        memzero(&cpuCtx, sizeof(cpuCtx));
+        cpuCtx.Valid = TRUE;
+        cpuCtx.Rip   = gVcpu->Regs.Rip;
+        cpuCtx.Cr3   = gVcpu->Regs.Cr3;
+        cpuCtx.Cpu   = gVcpu->Index;
+
+        (void)IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourceCodeEpt, drvHint, &cpuCtx);
+    }
 
     if (introGuestNotAllowed != *Action)
     {

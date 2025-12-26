@@ -8,8 +8,6 @@
 #include "intronet.h"
 #include "introstatus.h"
 
-#define LIX_FDTABLE_MAX_FDS_CAP     2048u        ///< The maximum number of file descriptors to be iterated.
-
 ///
 /// @brief An internal structure used to cache the "struct proto" addresses of required connection types.
 ///

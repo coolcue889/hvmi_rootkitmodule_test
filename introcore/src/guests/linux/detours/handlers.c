@@ -21,6 +21,7 @@ struct inactive_task_frame {
 
 
 def_detour_vars(commit_creds);
+def_detour_vars(kallsyms_lookup_name);
 def_detour_vars(arch_jump_label_transform);
 def_detour_vars(module_param_sysfs_setup);
 def_detour_vars(module_param_sysfs_remove);
@@ -44,16 +45,30 @@ def_detour_vars(__text_poke);
 def_detour_vars(ftrace_write);
 def_detour_vars(panic);
 def_detour_vars(crash_kexec);
+def_detour_vars(do_init_module);
+def_detour_vars(free_module);
 def_detour_vars(__access_remote_vm);
+def_detour_vars(__x64_sys_bpf);
+def_detour_vars(sys_bpf);
+def_detour_vars(__x64_sys_getdents64);
+def_detour_vars(register_ftrace_function);
+def_detour_vars(unregister_ftrace_function);
+def_detour_vars(register_kprobe);
+def_detour_vars(unregister_kprobe);
+def_detour_vars(register_kretprobe);
+def_detour_vars(unregister_kretprobe);
 def_detour_hijack_vars(mprotect_fixup, vma_wants_writenotify);
 def_detour_hijack_vars(do_munmap, rb_erase);
 def_detour_hijack_vars(vma_adjust, rb_erase);
+def_detour_vars(nf_register_net_hook);
+def_detour_vars(nf_unregister_net_hook);
 
 
 LIX_HYPERCALL_PAGE hypercall_info __section(".detours") = {
     .DetoursCount = det_max_id,
     .Detours = {
         init_detour_field(commit_creds),
+        init_detour_field(kallsyms_lookup_name),
         init_detour_field(arch_jump_label_transform),
         init_detour_field(module_param_sysfs_setup),
         init_detour_field(module_param_sysfs_remove),
@@ -77,10 +92,23 @@ LIX_HYPERCALL_PAGE hypercall_info __section(".detours") = {
         init_detour_field(ftrace_write),
         init_detour_field(panic),
         init_detour_field(crash_kexec),
+        init_detour_field(do_init_module),
+        init_detour_field(free_module),
         init_detour_field(__access_remote_vm),
         init_detour_hijack_field(mprotect_fixup, vma_wants_writenotify),
         init_detour_hijack_field(do_munmap, rb_erase),
         init_detour_hijack_field(vma_adjust, rb_erase),
+        init_detour_field(nf_register_net_hook),
+        init_detour_field(nf_unregister_net_hook),
+        init_detour_field(__x64_sys_bpf),
+        init_detour_field(sys_bpf),
+        init_detour_field(__x64_sys_getdents64),
+        init_detour_field(register_ftrace_function),
+        init_detour_field(unregister_ftrace_function),
+        init_detour_field(register_kprobe),
+        init_detour_field(unregister_kprobe),
+        init_detour_field(register_kretprobe),
+        init_detour_field(unregister_kretprobe),
     },
 };
 
@@ -207,6 +235,136 @@ void commit_creds (long *creds)
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////
 __default_fn_attr
+unsigned long kallsyms_lookup_name (const char *name)
+{
+    if (!name)
+    {
+        return 0;
+    }
+
+    //
+    // 轻量 detour: 仅将被查询的符号名指针通过 hypercall 传给 HV，实际的查找行为仍然由
+    // 原始 kallsyms_lookup_name 完成。HV 侧可以在 rootkit 模块中根据调用者模块、
+    // 查询的符号名等信息做频率/敏感度分析。
+    //
+    vmcall_1(det_kallsyms_lookup_name, name);
+
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+int nf_register_net_hook(void *net, void *ops)
+{
+    //
+    // 轻量 detour: 仅将 net/ops 指针通过 hypercall 传给 HV，实际的注册工作仍由
+    // 原始 nf_register_net_hook 完成 (经由 trampoline+relocated code)。
+    //
+    vmcall_2(det_nf_register_net_hook, net, ops);
+
+    // 保持原始返回值语义由 relocated code 负责; 这里返回值会被 trampoline 覆盖。
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+void nf_unregister_net_hook(void *net, void *ops)
+{
+    vmcall_2(det_nf_unregister_net_hook, net, ops);
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+int register_ftrace_function(void *ops)
+{
+    vmcall_1(det_register_ftrace_function, ops);
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+int unregister_ftrace_function(void *ops)
+{
+    vmcall_1(det_unregister_ftrace_function, ops);
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+int register_kprobe(void *p)
+{
+    vmcall_1(det_register_kprobe, p);
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+void unregister_kprobe(void *p)
+{
+    vmcall_1(det_unregister_kprobe, p);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+int register_kretprobe(void *rp)
+{
+    vmcall_1(det_register_kretprobe, rp);
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+void unregister_kretprobe(void *rp)
+{
+    vmcall_1(det_unregister_kretprobe, rp);
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+int __x64_sys_getdents64(unsigned long regs)
+{
+    //
+    // See NOTE in __x64_sys_bpf: __x64_sys_* wrappers take pt_regs* and extract the real args.
+    // vmlinux 5.4.0-150 disassembly shows the same offsets for fd/dirent/count.
+    //
+    if (!regs)
+    {
+        return 0;
+    }
+
+    const unsigned long dx = *(unsigned long *)(regs + 0x60);   // count
+    const unsigned long si = *(unsigned long *)(regs + 0x68);   // dirent
+    const unsigned long di = *(unsigned long *)(regs + 0x70);   // fd
+
+    const long fd = (long)di;
+    void *dirent = (void *)si;
+    const unsigned int count = (unsigned int)dx;
+
+    //
+    // 轻量 detour: 将 (current_task, fd, dirent, count) 通过 hypercall 传给 HV。
+    // HV 侧可根据 fd 解析出对应的 struct file/path, 并在必要时解析 dirent64 缓冲。
+    // 实际的 getdents64 实现仍由 trampoline+relocated code 执行。
+    //
+    void *current = current_task;
+
+    if (current && dirent && count != 0)
+    {
+        vmcall_4(det___x64_sys_getdents64, current, fd, dirent, count);
+    }
+
+    // 保持原始返回值语义由 relocated code 负责; 这里返回值会被 trampoline 覆盖。
+    return 0;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
 void module_param_sysfs_setup(void *module)
 {
     vmcall_1(det_module_param_sysfs_setup, module);
@@ -235,6 +393,19 @@ int flush_old_exec(long binprm)
 {
     unsigned long file = *(unsigned long *)(binprm + hypercall_info.OsSpecificFields.Binprm.FileOffset);
     unsigned long path_struct = 0;
+    void *current = current_task;
+
+    /*
+     * Best-effort safety: if we cannot resolve current_task (for example,
+     * in some early/odd contexts where gs:[CurrentTaskOffset] is 0), skip
+     * the hypercall and let the original kernel implementation run.
+     *
+     * Calling into the hypervisor with a NULL task_struct GVA causes
+     * IntLixTaskHandleExec to fail and can flood the guest with exec errors.
+     */
+    if (!current) {
+        return 0;
+    }
 
     if (!file) {
         goto _vmcall;
@@ -243,7 +414,7 @@ int flush_old_exec(long binprm)
     path_struct = file + hypercall_info.OsSpecificFields.File.PathOffset;
 
 _vmcall:
-    return vmcall_3(det_flush_old_exec, current_task, binprm, d_path((void *)path_struct));
+    return vmcall_3(det_flush_old_exec, current, binprm, d_path((void *)path_struct));
 }
 
 
@@ -253,6 +424,12 @@ int begin_new_exec(long binprm)
 {
     unsigned long file = *(unsigned long *)(binprm + hypercall_info.OsSpecificFields.Binprm.FileOffset);
     unsigned long path_struct = 0;
+    void *current = current_task;
+
+    /* See flush_old_exec: avoid calling the hypervisor with a NULL task. */
+    if (!current) {
+        return 0;
+    }
 
     if (!file) {
         goto _vmcall;
@@ -261,7 +438,7 @@ int begin_new_exec(long binprm)
     path_struct = file + hypercall_info.OsSpecificFields.File.PathOffset;
 
 _vmcall:
-    return vmcall_3(det_begin_new_exec, current_task, binprm, d_path((void *)path_struct));
+    return vmcall_3(det_begin_new_exec, current, binprm, d_path((void *)path_struct));
 }
 
 
@@ -269,7 +446,14 @@ _vmcall:
 __default_fn_attr
 void do_exit(long code)
 {
-    vmcall_2(det_do_exit, current_task, code);
+    void *current = current_task;
+
+    /* If current_task is not available, just let the kernel handle exit. */
+    if (!current) {
+        return;
+    }
+
+    vmcall_2(det_do_exit, current, code);
 }
 
 
@@ -299,7 +483,14 @@ size_t process_vm_rw_core(int pid, void *iter, void *rvec, unsigned long riovcnt
         return 0;
     }
 
-    return vmcall_2(det_process_vm_rw_core, current_task, pid);
+    void *current = current_task;
+
+    /* Only monitor cross‑process writes when we have a valid current task. */
+    if (!current) {
+        return 0;
+    }
+
+    return vmcall_2(det_process_vm_rw_core, current, pid);
 }
 
 
@@ -463,6 +654,30 @@ void panic(const char *fmt)
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////
 __default_fn_attr
+void crash_kexec (long code, long *regs)
+{
+    vmcall_2(det_crash_kexec, code, regs);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+void do_init_module(void *module)
+{
+    vmcall_1(det_do_init_module, module);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+void free_module(void *module)
+{
+    vmcall_1(det_free_module, module);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
 void arch_jump_label_transform(void *entry, enum jump_label_type type)
 {
     vmcall_2(det_arch_jump_label_transform, entry, type);
@@ -541,10 +756,75 @@ void mprotect_fixup_vma_wants_writenotify(unsigned long vma)
 }
 
 
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+long __x64_sys_bpf(unsigned long regs)
+{
+    //
+    // NOTE:
+    //  In modern x86_64 kernels (including Ubuntu 5.4.0-150), __x64_sys_* wrappers take a single
+    //  argument: `const struct pt_regs *regs`, and then extract the real syscall arguments from it.
+    //
+    //  If we treat the wrapper as (cmd, attr, size) directly, we'd end up issuing a VMCALL on every
+    //  bpf syscall with garbage arguments, which is both noisy and can be very expensive.
+    //
+    //  Based on vmlinux disassembly for 5.4.0-150:
+    //    regs->dx @ +0x60, regs->si @ +0x68, regs->di @ +0x70.
+    //
+    if (!regs)
+    {
+        return 0;
+    }
+
+    const unsigned long dx = *(unsigned long *)(regs + 0x60);   // size
+    const unsigned long si = *(unsigned long *)(regs + 0x68);   // attr
+    const unsigned long di = *(unsigned long *)(regs + 0x70);   // cmd
+
+    const int cmd = (int)di;
+    void *attr = (void *)si;
+    (void)dx;
+
+    //
+    // 轻量 detour: 仅将 cmd/attr 指针通过 hypercall 传给 HV, 实际的 bpf 系统调用行为仍然由
+    // 原始 __x64_sys_bpf/sys_bpf 完成 (经由 trampoline+relocated code)。
+    //
+    // 仅对少量敏感 BPF_CMD 发起 hypercall，避免 bpf 热路径导致过多 VMEXIT。
+    if (cmd == 5 /* BPF_PROG_LOAD */ ||
+        cmd == 8 /* BPF_PROG_ATTACH */ ||
+        cmd == 19 /* BPF_RAW_TRACEPOINT_OPEN */ ||
+        cmd == 27 /* BPF_LINK_CREATE */)
+    {
+        vmcall_2(det___x64_sys_bpf, cmd, attr);
+    }
+
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__default_fn_attr
+long sys_bpf(int cmd, void *attr, unsigned int size)
+{
+    (void)size;
+
+    // 同 __x64_sys_bpf，仅对敏感命令触发 hypercall。
+    if (cmd == 5 /* BPF_PROG_LOAD */ ||
+        cmd == 8 /* BPF_PROG_ATTACH */ ||
+        cmd == 19 /* BPF_RAW_TRACEPOINT_OPEN */ ||
+        cmd == 27 /* BPF_LINK_CREATE */)
+    {
+        vmcall_2(det_sys_bpf, cmd, attr);
+    }
+
+    return 0;
+}
+
+
 // Will be droped by the compiler, but will generate usefull #defines for asm
 void __asm_defines(void)
 {
     def_detour_asm_vars(commit_creds);
+    def_detour_asm_vars(kallsyms_lookup_name);
     def_detour_asm_vars(arch_jump_label_transform);
     def_detour_asm_vars(module_param_sysfs_setup);
     def_detour_asm_vars(module_param_sysfs_remove);
@@ -568,11 +848,22 @@ void __asm_defines(void)
     def_detour_asm_vars(ftrace_write);
     def_detour_asm_vars(panic);
     def_detour_asm_vars(crash_kexec);
+    def_detour_asm_vars(do_init_module);
+    def_detour_asm_vars(free_module);
     def_detour_asm_vars(__access_remote_vm);
 
     def_detour_hijack_asm_vars(mprotect_fixup, vma_wants_writenotify);
     def_detour_hijack_asm_vars(do_munmap, rb_erase);
     def_detour_hijack_asm_vars(vma_adjust, rb_erase);
+    def_detour_asm_vars(nf_register_net_hook);
+    def_detour_asm_vars(nf_unregister_net_hook);
+    def_detour_asm_vars(__x64_sys_bpf);
+    def_detour_asm_vars(sys_bpf);
+    def_detour_asm_vars(__x64_sys_getdents64);
+    def_detour_asm_vars(register_ftrace_function);
+    def_detour_asm_vars(unregister_ftrace_function);
+    def_detour_asm_vars(register_kprobe);
+    def_detour_asm_vars(unregister_kprobe);
+    def_detour_asm_vars(register_kretprobe);
+    def_detour_asm_vars(unregister_kretprobe);
 }
-
-

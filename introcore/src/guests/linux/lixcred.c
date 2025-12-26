@@ -12,6 +12,7 @@
 #include "lixstack.h"
 #include "kernvm.h"
 #include "lixrootkit.h"
+#include "drivers.h"
 
 
 ///
@@ -394,6 +395,7 @@ IntLixCredAdd(
 
     *Creds = NULL;
 
+    // 仅在启用了 KM_CREDS 保护时才建模/校验 cred。
     if (!(gGuest.CoreOptions.Current & INTRO_OPT_PROT_KM_CREDS))
     {
         return INT_STATUS_NOT_NEEDED_HINT;
@@ -403,7 +405,7 @@ IntLixCredAdd(
     {
         if (CredsGva == pExtCreds->Gva)
         {
-            // Maybe do an integrity check here?
+            // 已存在，增加引用计数后直接返回。
             pExtCreds->RefCount++;
             *Creds = pExtCreds;
 
@@ -417,7 +419,7 @@ IntLixCredAdd(
         return INT_STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    pCreds->Gva = CredsGva;
+    pCreds->Gva      = CredsGva;
     pCreds->RefCount = 1;
 
     status = IntLixCredCalculateChecksum(CredsGva, &pCreds->Checksum);
@@ -571,6 +573,13 @@ IntLixCredsVerify(
         Task->Dpi.StolenTokens = TRUE;
     }
 
+    //
+    // 通知 rootkit 子系统: 发生了一次凭据完整性破坏。这样可以在 rootkit
+    // 的 CV‑3 视图中将“完整性引擎视图 vs 预期视图”的不一致统一记录到
+    // EVENT_ROOTKIT_VIOLATION 流里, 便于与进程可见性/ghost code 等信息一起分析。
+    //
+    IntLixRootkitOnCredIntegrityViolation(Task);
+
     IntLixTaskSendCredViolationEvent(Task);
 }
 
@@ -718,31 +727,43 @@ IntLixCommitCredsHandle(
 
     UNREFERENCED_PARAMETER(Detour);
 
-    LIX_TASK_OBJECT *pTask = IntLixTaskFindByGva(gVcpu->Regs.R8);
-    if (NULL == pTask)
-    {
-        ERROR("[ERROR] IntLixTaskGetCurrent returned NULL\n");
-        return INT_STATUS_SUCCESS;
-    }
+    //
+    // 首选通过当前 VCPU 的 task 缓存获取当前进程; 若失败, fallback 到
+    // 通过 detour 传进来的 current_task GVA (R8) 做一次查找。
+    //
+    LIX_TASK_OBJECT *pTask = IntLixTaskGetCurrent(IG_CURRENT_VCPU);
+    if (NULL == pTask) pTask = IntLixTaskFindByGva(gVcpu->Regs.R8);
+    if (NULL == pTask || pTask->KernelMode || 0 == pTask->Pid) return INT_STATUS_SUCCESS;
 
-    if (pTask->KernelMode)
-    {
-        return INT_STATUS_SUCCESS;
-    }
+    //
+    // 尽力解析出调用方 RIP: 优先从栈上取返回地址, 失败时退回到当前 RIP。
+    //
+    QWORD callerRip = 0;
+    (void)IntKernVirtMemFetchQword(gVcpu->Regs.Rsp, &callerRip);
+    if (!callerRip) callerRip = gVcpu->Regs.Rip;
 
+    //
+    // 新 cred 的 GVA:
+    //  - 对于原始 commit_creds 原型, 第一个参数 new 为 RDI;
+    //  - detour 侧通过 vmcall_2 将 (current, creds) 额外放入 R8/R9 传给 HV;
+    //  - 由于 vmcall 本身会覆盖 RDI 为 hypercall id, 这里优先从 RDI 取, 如
+    //    非内核指针则回退到 R9 (第二个 vmcall 参数)。
+    //
+    QWORD newCredGva = IS_KERNEL_POINTER_LIX(gVcpu->Regs.Rdi) ? gVcpu->Regs.Rdi :
+                       IS_KERNEL_POINTER_LIX(gVcpu->Regs.R9)  ? gVcpu->Regs.R9  : 0;
+    if (!IS_KERNEL_POINTER_LIX(newCredGva)) return INT_STATUS_SUCCESS;
+
+    //
+    // 恢复基于 CredAltered 的分支逻辑:
+    //  - 若 CAMI 标记 binprm->cred 会被 LSM 改写, 仅在 in_execve==0 时做一次旧 cred 完整性校验;
+    //  - 否则, 对旧 cred 无条件做一次完整性校验。
+    //
     if (LIX_FIELD(Info, CredAltered))
     {
         DWORD in;
-
         status = IntKernVirtMemFetchDword(pTask->Gva + LIX_FIELD(TaskStruct, InExecve), &in);
-        if (!INT_SUCCESS(status))
+        if (INT_SUCCESS(status) && 0 == (in & BIT(LIX_FIELD(TaskStruct, InExecveBit))))
         {
-            ERROR("[ERROR] IntKernVirtMemFetchDword failed for %llx with status: %08x\n",
-                    pTask->Gva + LIX_FIELD(TaskStruct, InExecve), status);
-        }
-        else if (0 == (in & BIT(LIX_FIELD(TaskStruct, InExecveBit))))
-        {
-            // We should make one last check to be sure they haven't changed in the meantime
             IntLixCredsVerify(pTask);
         }
     }
@@ -750,24 +771,12 @@ IntLixCommitCredsHandle(
     {
         IntLixCredsVerify(pTask);
     }
-
-    status = IntLixCredAdd(gVcpu->Regs.R9, &newCreds);
-    if (!INT_SUCCESS(status))
-    {
-        ERROR("[ERROR] IntLixCredAdd failed for %s (%d 0x%llx). Status: 0x%08x\n",
-              pTask->Comm, pTask->Pid, pTask->Gva, status);
-    }
-
-    // Notify the Linux rootkit monitoring subsystem about this
-    // credentials change. This allows the new module to perform its
-    // own analysis (for example, detecting Reptile-like privilege
-    // escalations) without altering the existing lixcred logic.
-    // 通知 rootkit 模块：发生了一次 commit_creds
+    status = IntLixCredAdd(newCredGva, &newCreds);
+    if (status == INT_STATUS_NOT_NEEDED_HINT) newCreds = NULL;
     IntLixRootkitOnCommitCreds(pTask->Gva,
                                (pTask->Creds != NULL) ? pTask->Creds->Gva : 0,
-                               gVcpu->Regs.R9,
-                               gVcpu->Regs.Rip);
-
+                               newCredGva,
+                               callerRip);
     IntLixCredRemove(&pTask->Creds);
     pTask->Creds = newCreds;
 

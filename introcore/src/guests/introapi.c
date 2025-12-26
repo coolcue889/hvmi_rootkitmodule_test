@@ -1333,21 +1333,113 @@ IntExportRootkitBaselineT0(
 
     memzero(Baseline, sizeof(*Baseline));
 
-    Baseline->Version               = 5;
+    Baseline->Version               = 10;
     Baseline->KernelBaseValid       = localExport.KernelBaseValid;
     Baseline->KernelBase            = localExport.KernelBase;
     Baseline->SyscallTableBaseValid = localExport.SyscallTableBaseValid;
     Baseline->SyscallTableBase      = localExport.SyscallTableBase;
+    Baseline->SyscallTableBaseOffValid = localExport.SyscallTableBaseOffValid;
+    Baseline->SyscallTableBaseOff      = localExport.SyscallTableBaseOff;
     Baseline->SyscallTableHashValid = localExport.SyscallTableHashValid;
     Baseline->SyscallTableHash      = localExport.SyscallTableHash;
     Baseline->MsrLstarValid         = localExport.MsrLstarValid;
     Baseline->MsrLstar              = localExport.MsrLstar;
+    Baseline->MsrLstarOffValid      = localExport.MsrLstarOffValid;
+    Baseline->MsrLstarOff           = localExport.MsrLstarOff;
 
     Baseline->ModulesHeadValid      = localExport.ModulesHeadValid;
     Baseline->ModulesHead           = localExport.ModulesHead;
+    Baseline->ModulesHeadOffValid   = localExport.ModulesHeadOffValid;
+    Baseline->ModulesHeadOff        = localExport.ModulesHeadOff;
 
     Baseline->TasklistHeadValid     = localExport.TasklistHeadValid;
     Baseline->TasklistHead          = localExport.TasklistHead;
+    Baseline->TasklistHeadOffValid  = localExport.TasklistHeadOffValid;
+    Baseline->TasklistHeadOff       = localExport.TasklistHeadOff;
+
+    Baseline->IdtInt80HandlerValid      = localExport.IdtInt80HandlerValid;
+    Baseline->IdtInt80Handler           = localExport.IdtInt80Handler;
+    Baseline->IdtInt80HandlerOffValid   = localExport.IdtInt80HandlerOffValid;
+    Baseline->IdtInt80HandlerOff        = localExport.IdtInt80HandlerOff;
+
+    Baseline->IdtPageFaultHandlerValid  = localExport.IdtPageFaultHandlerValid;
+    Baseline->IdtPageFaultHandler       = localExport.IdtPageFaultHandler;
+    Baseline->IdtPageFaultHandlerOffValid = localExport.IdtPageFaultHandlerOffValid;
+    Baseline->IdtPageFaultHandlerOff      = localExport.IdtPageFaultHandlerOff;
+
+    Baseline->LsmHookHeadsHashValid     = localExport.LsmHookHeadsHashValid;
+    Baseline->LsmHookHeadsHash          = localExport.LsmHookHeadsHash;
+
+    Baseline->NfHooksNeededAddrValid    = localExport.NfHooksNeededAddrValid;
+    Baseline->NfHooksNeededAddr         = localExport.NfHooksNeededAddr;
+    Baseline->NfHooksNeededOffValid     = localExport.NfHooksNeededOffValid;
+    Baseline->NfHooksNeededOff          = localExport.NfHooksNeededOff;
+    Baseline->NfHooksNeededHashValid    = localExport.NfHooksNeededHashValid;
+    Baseline->NfHooksNeededHash         = localExport.NfHooksNeededHash;
+
+    Baseline->InitCredHashValid         = localExport.InitCredHashValid;
+    Baseline->InitCredHash              = localExport.InitCredHash;
+
+    Baseline->ProcModulesFopsHashValid  = localExport.ProcModulesFopsHashValid;
+    Baseline->ProcModulesFopsHash       = localExport.ProcModulesFopsHash;
+
+    Baseline->ProcRootFopsHashValid     = localExport.ProcRootFopsHashValid;
+    Baseline->ProcRootFopsHash          = localExport.ProcRootFopsHash;
+
+    Baseline->ProcNetTcp4SeqOpsHashValid = localExport.ProcNetTcp4SeqOpsHashValid;
+    Baseline->ProcNetTcp4SeqOpsHash      = localExport.ProcNetTcp4SeqOpsHash;
+
+    Baseline->ProcNetTcp6SeqOpsHashValid = localExport.ProcNetTcp6SeqOpsHashValid;
+    Baseline->ProcNetTcp6SeqOpsHash      = localExport.ProcNetTcp6SeqOpsHash;
+
+    Baseline->ProcNetUdpSeqOpsHashValid  = localExport.ProcNetUdpSeqOpsHashValid;
+    Baseline->ProcNetUdpSeqOpsHash       = localExport.ProcNetUdpSeqOpsHash;
+
+    Baseline->ProcNetUdp6SeqOpsHashValid = localExport.ProcNetUdp6SeqOpsHashValid;
+    Baseline->ProcNetUdp6SeqOpsHash      = localExport.ProcNetUdp6SeqOpsHash;
+
+    Baseline->NfIpv4PreroutingChainValid   = localExport.NfIpv4PreroutingChainValid;
+    Baseline->NfIpv4PreroutingChainHash    = localExport.NfIpv4PreroutingChainHash;
+    Baseline->NfIpv4LocalInChainValid      = localExport.NfIpv4LocalInChainValid;
+    Baseline->NfIpv4LocalInChainHash       = localExport.NfIpv4LocalInChainHash;
+    Baseline->NfIpv4ForwardChainValid      = localExport.NfIpv4ForwardChainValid;
+    Baseline->NfIpv4ForwardChainHash       = localExport.NfIpv4ForwardChainHash;
+    Baseline->NfIpv4LocalOutChainValid     = localExport.NfIpv4LocalOutChainValid;
+    Baseline->NfIpv4LocalOutChainHash      = localExport.NfIpv4LocalOutChainHash;
+    Baseline->NfIpv4PostroutingChainValid  = localExport.NfIpv4PostroutingChainValid;
+    Baseline->NfIpv4PostroutingChainHash   = localExport.NfIpv4PostroutingChainHash;
+
+    Baseline->NfIpv6PreroutingChainValid   = localExport.NfIpv6PreroutingChainValid;
+    Baseline->NfIpv6PreroutingChainHash    = localExport.NfIpv6PreroutingChainHash;
+    Baseline->NfIpv6LocalInChainValid      = localExport.NfIpv6LocalInChainValid;
+    Baseline->NfIpv6LocalInChainHash       = localExport.NfIpv6LocalInChainHash;
+    Baseline->NfIpv6ForwardChainValid      = localExport.NfIpv6ForwardChainValid;
+    Baseline->NfIpv6ForwardChainHash       = localExport.NfIpv6ForwardChainHash;
+    Baseline->NfIpv6LocalOutChainValid     = localExport.NfIpv6LocalOutChainValid;
+    Baseline->NfIpv6LocalOutChainHash      = localExport.NfIpv6LocalOutChainHash;
+    Baseline->NfIpv6PostroutingChainValid  = localExport.NfIpv6PostroutingChainValid;
+    Baseline->NfIpv6PostroutingChainHash   = localExport.NfIpv6PostroutingChainHash;
+
+    Baseline->NfArpInChainValid            = localExport.NfArpInChainValid;
+    Baseline->NfArpInChainHash             = localExport.NfArpInChainHash;
+    Baseline->NfArpOutChainValid           = localExport.NfArpOutChainValid;
+    Baseline->NfArpOutChainHash            = localExport.NfArpOutChainHash;
+    Baseline->NfArpForwardChainValid       = localExport.NfArpForwardChainValid;
+    Baseline->NfArpForwardChainHash        = localExport.NfArpForwardChainHash;
+
+    Baseline->NfBridgePreroutingChainValid = localExport.NfBridgePreroutingChainValid;
+    Baseline->NfBridgePreroutingChainHash  = localExport.NfBridgePreroutingChainHash;
+    Baseline->NfBridgeLocalInChainValid    = localExport.NfBridgeLocalInChainValid;
+    Baseline->NfBridgeLocalInChainHash     = localExport.NfBridgeLocalInChainHash;
+    Baseline->NfBridgeForwardChainValid    = localExport.NfBridgeForwardChainValid;
+    Baseline->NfBridgeForwardChainHash     = localExport.NfBridgeForwardChainHash;
+    Baseline->NfBridgeLocalOutChainValid   = localExport.NfBridgeLocalOutChainValid;
+    Baseline->NfBridgeLocalOutChainHash    = localExport.NfBridgeLocalOutChainHash;
+    Baseline->NfBridgePostroutingChainValid= localExport.NfBridgePostroutingChainValid;
+    Baseline->NfBridgePostroutingChainHash = localExport.NfBridgePostroutingChainHash;
+
+    Baseline->GdtKernelCsDescValid      = localExport.GdtKernelCsDescValid;
+    Baseline->GdtKernelCsDesc           = localExport.GdtKernelCsDesc;
 
     Baseline->FuncCommitCredsValid       = localExport.FuncCommitCredsValid;
     Baseline->FuncCommitCredsHash        = localExport.FuncCommitCredsHash;

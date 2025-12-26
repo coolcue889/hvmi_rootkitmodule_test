@@ -11,8 +11,65 @@
 #include "guests.h"
 #include "crc32.h"
 #include "lixksym.h"
+#include "kernvm.h"
+#include "lixmodule.h"
+#include "lixrootkit.h"
 
+// Netfilter detour callbacks (CV-8 behavior view).
+INTSTATUS
+IntLixNfRegisterNetHookHandle(
+    _In_ void *Detour
+    );
 
+INTSTATUS
+IntLixNfUnregisterNetHookHandle(
+    _In_ void *Detour
+    );
+
+// BPF syscall detour callback (CV-11 limited behavior view).
+INTSTATUS
+IntLixBpfSyscallHandle(
+    _In_ void *Detour
+    );
+
+// getdents64 detour callback (CV‑1b real /proc view).
+INTSTATUS
+IntLixGetdents64Handle(
+    _In_ void *Detour
+    );
+
+// Tracing (ftrace/kprobe) registration detour callbacks.
+INTSTATUS
+IntLixFtraceRegisterFunctionHandle(
+    _In_ void *Detour
+    );
+
+INTSTATUS
+IntLixFtraceUnregisterFunctionHandle(
+    _In_ void *Detour
+    );
+
+INTSTATUS
+IntLixKprobeRegisterHandle(
+    _In_ void *Detour
+    );
+
+INTSTATUS
+IntLixKprobeUnregisterHandle(
+    _In_ void *Detour
+    );
+
+INTSTATUS
+IntLixKretprobeRegisterHandle(
+    _In_ void *Detour
+    );
+
+INTSTATUS
+IntLixKretprobeUnregisterHandle(
+    _In_ void *Detour
+    );
+
+// Module load/unload detours: maintain independent physical module view.
 ///
 /// @brief Create a new #LIX_FN_DETOUR entry.
 ///
@@ -66,39 +123,111 @@
 ///
 /// @brief An array of the #LIX_FN_DETOUR that contains all detours used by the introspection engine.
 ///
+/// 当前启用的 detour 覆盖:
+///   - CV‑1/1B: fork/exec/exit + getdents64(/proc)；
+///   - CV‑3: commit_creds；
+///   - CV‑4: 模块加载/卸载相关（驱动视图）；
+///   - CV‑8: netfilter register/unregister；
+///   - CV‑11: sys_bpf；
+///   - CV‑12: text_poke/__text_poke/ftrace_write；
+///   - 以及 panic/crash_kexec 等低频事件。
+///
+/// 其它 UM/VMA 相关 detour（VMA 链表、__access_remote_vm、ptrace/process_vm_rw_core 等）
+/// 暂时保持关闭，避免对登录/GUI 热路径带来额外 VMEXIT/EPT 影响。
+///
 const LIX_FN_DETOUR gLixHookHandlersx64[] =
 {
-    __init_detour_entry(commit_creds,                   IntLixCommitCredsHandle,        DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(arch_jump_label_transform,      IntLixJumpLabelHandler,         INTRO_OPT_PROT_KM_LX_TEXT_READS                         ),
-    __init_detour_entry(module_param_sysfs_setup,       IntDriverLoadHandler,           DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(module_param_sysfs_remove,      IntDriverUnloadHandler,         DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(wake_up_new_task,               IntLixTaskHandleFork,           DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(flush_old_exec,                 IntLixTaskHandleExec,           DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(begin_new_exec,                 IntLixTaskHandleExec,           DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(do_exit,                        IntLixTaskHandleDoExit,         DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(arch_ptrace,                    IntLixTaskHandlePtrace,         INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(compat_arch_ptrace,             IntLixTaskHandlePtrace,         INTRO_OPT_ENABLE_UM_PROTECTION                          ),
+    //
+    // CV‑3 行为视图: commit_creds detour, 用于建立提权调用历史。
+    //
+    __init_detour_entry(commit_creds,             IntLixCommitCredsHandle,   DETOUR_ENABLE_ALWAYS),
 
-    __init_detour_entry_regex(process_vm_rw_core,  "*", IntLixTaskHandleVmRw,         INTRO_OPT_ENABLE_UM_PROTECTION                          ),
+    //
+    // CV‑1: 进程生命周期建模 – 依赖 fork/exec/exit detour 维护 gLixTasks 视图。
+    //
+    __init_detour_entry(wake_up_new_task,         IntLixTaskHandleFork,      DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(flush_old_exec,           IntLixTaskHandleExec,      DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(begin_new_exec,           IntLixTaskHandleExec,      DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(do_exit,                  IntLixTaskHandleDoExit,    DETOUR_ENABLE_ALWAYS),
 
-    __init_detour_entry(__vma_link_rb,                  IntLixVmaInsert,                INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(change_protection,              IntLixVmaChangeProtection,      INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(vma_adjust,                     IntLixVmaAdjust,                INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(__vma_adjust,                   IntLixVmaAdjust,                INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(vma_rb_erase,                   IntLixVmaRemove,                INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(__vma_rb_erase,                 IntLixVmaRemove,                INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(expand_downwards,               IntLixVmaExpandDownwards,       INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(complete_signal,                IntLixCrashHandle,              INTRO_OPT_ENABLE_UM_PROTECTION                          ),
-    __init_detour_entry(text_poke,                      IntLixTextPokeHandler,          DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(__text_poke,                    IntLixTextPokeHandler,          DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(ftrace_write,                   IntLixFtraceHandler,            DETOUR_ENABLE_ALWAYS                                    ),
-    __init_detour_entry(panic,                          IntLixCrashPanicHandler,        INTRO_OPT_PANIC_CLEANUP | INTRO_OPT_EVENT_OS_CRASH      ),
-    __init_detour_entry(crash_kexec,                    IntLixCrashPanicHandler,        INTRO_OPT_PANIC_CLEANUP | INTRO_OPT_EVENT_OS_CRASH      ),
-    __init_detour_entry(__access_remote_vm,             IntLixAccessRemoteVmHandler,    INTRO_OPT_ENABLE_UM_PROTECTION                          ),
+    //
+    // 模块加载/卸载 detour: 原有 HVMI 驱动视图，用于维护 KERNEL_DRIVER 列表（CV‑4 逻辑视图）。
+    //
+    __init_detour_entry(module_param_sysfs_setup, IntDriverLoadHandler,      DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(module_param_sysfs_remove,IntDriverUnloadHandler,    DETOUR_ENABLE_ALWAYS),
 
-    __init_detour_entry_hijack(mprotect_fixup,     vma_wants_writenotify,          IntLixVmaChangeProtection,      INTRO_OPT_ENABLE_UM_PROTECTION),
-    __init_detour_entry_hijack(do_munmap,          rb_erase,                       IntLixVmaRemove,                INTRO_OPT_ENABLE_UM_PROTECTION),
-    __init_detour_entry_hijack(vma_adjust,         rb_erase,                       IntLixVmaRemove,                INTRO_OPT_ENABLE_UM_PROTECTION),
+    //
+    // 与 CV‑4 (模块视图) 直接相关: do_init_module/free_module detour,
+    // 用于独立维护物理模块视图（gLixRkModulePhysView）。
+    //
+    __init_detour_entry(do_init_module,           IntLixDoInitModuleHandle,  DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(free_module,              IntLixFreeModuleHandle,    DETOUR_ENABLE_ALWAYS),
+
+    //
+    // CV‑1B: 真实 /proc 行为视图 – getdents64 detour，仅做轻量事件上报，不改变 guest 语义。
+    //
+    __init_detour_entry(__x64_sys_getdents64,     IntLixGetdents64Handle,    DETOUR_ENABLE_ALWAYS),
+
+    //
+    // OS 崩溃事件: panic/crash_kexec detour。
+    // （保留启用，用于捕获 guest 崩溃）
+    __init_detour_entry(panic,                    IntLixCrashPanicHandler,
+                        INTRO_OPT_PANIC_CLEANUP | INTRO_OPT_EVENT_OS_CRASH),
+    __init_detour_entry(crash_kexec,              IntLixCrashPanicHandler,
+                        INTRO_OPT_PANIC_CLEANUP | INTRO_OPT_EVENT_OS_CRASH),
+
+    //
+    // 
+    //
+
+    // ---- UM / VMA / EPT‑exec 相关 detour ----
+    // __init_detour_entry(arch_ptrace,            IntLixTaskHandlePtrace,         INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(compat_arch_ptrace,     IntLixTaskHandlePtrace,         INTRO_OPT_ENABLE_UM_PROTECTION),
+    
+    // __init_detour_entry_regex(process_vm_rw_core,  "*",
+    //                           IntLixTaskHandleVmRw,    INTRO_OPT_ENABLE_UM_PROTECTION),
+    
+    // __init_detour_entry(__vma_link_rb,          IntLixVmaInsert,                INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(change_protection,      IntLixVmaChangeProtection,      INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(vma_adjust,             IntLixVmaAdjust,                INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(__vma_adjust,           IntLixVmaAdjust,                INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(vma_rb_erase,           IntLixVmaRemove,                INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(__vma_rb_erase,         IntLixVmaRemove,                INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(expand_downwards,       IntLixVmaExpandDownwards,       INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry(__access_remote_vm,     IntLixAccessRemoteVmHandler,    INTRO_OPT_ENABLE_UM_PROTECTION),
+    
+    // // 中间函数 hijack detour（也属于 VMA / UM 保护路径）
+    // __init_detour_entry_hijack(mprotect_fixup,  vma_wants_writenotify,
+    //                            IntLixVmaChangeProtection,  INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry_hijack(do_munmap,       rb_erase,
+    //                            IntLixVmaRemove,           INTRO_OPT_ENABLE_UM_PROTECTION),
+    // __init_detour_entry_hijack(vma_adjust,      rb_erase,
+    //                            IntLixVmaRemove,           INTRO_OPT_ENABLE_UM_PROTECTION),
+
+    // ---- Rootkit 行为视图 detour ----
+    // Netfilter（CV‑8 行为视图）
+    __init_detour_entry(nf_register_net_hook,    IntLixNfRegisterNetHookHandle,  DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(nf_unregister_net_hook,  IntLixNfUnregisterNetHookHandle,DETOUR_ENABLE_ALWAYS),
+    //
+    // 符号枚举行为视图（kallsyms_lookup_name）
+    __init_detour_entry(kallsyms_lookup_name,   IntLixKsymLookupHandle,          DETOUR_ENABLE_ALWAYS),
+    
+    // text_poke / ftrace patch 视图
+    __init_detour_entry(text_poke,              IntLixTextPokeHandler,          DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(__text_poke,            IntLixTextPokeHandler,          DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(ftrace_write,           IntLixFtraceHandler,            DETOUR_ENABLE_ALWAYS),
+
+    // ftrace/kprobe 注册/注销行为视图（强识别，低频事件）
+    __init_detour_entry(register_ftrace_function,   IntLixFtraceRegisterFunctionHandle,     DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(unregister_ftrace_function, IntLixFtraceUnregisterFunctionHandle,   DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(register_kprobe,            IntLixKprobeRegisterHandle,             DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(unregister_kprobe,          IntLixKprobeUnregisterHandle,           DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(register_kretprobe,         IntLixKretprobeRegisterHandle,          DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(unregister_kretprobe,       IntLixKretprobeUnregisterHandle,        DETOUR_ENABLE_ALWAYS),
+    
+    // eBPF 行为视图（CV‑11）
+    __init_detour_entry(__x64_sys_bpf,           IntLixBpfSyscallHandle,          DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(sys_bpf,                 IntLixBpfSyscallHandle,          DETOUR_ENABLE_ALWAYS),
 };
 
 

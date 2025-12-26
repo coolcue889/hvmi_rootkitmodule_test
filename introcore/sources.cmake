@@ -83,6 +83,9 @@ set(introcore_sources
   src/guests/linux/lixmm.c
   src/guests/linux/lixmodule.c
   src/guests/linux/lixnet.c
+  src/guests/linux/lixnf.c
+  src/guests/linux/lixbpf.c
+  src/guests/linux/lixtrace.c
   src/guests/linux/lixprocess.c
   src/guests/linux/lixstack.c
   src/guests/linux/lixvdso.c

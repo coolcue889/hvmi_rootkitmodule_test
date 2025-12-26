@@ -206,17 +206,50 @@ IntLixFileGetDentry(
 /// @retval     #INT_STATUS_NOT_SUPPORTED   If the guest virtual address of the 'struct dentry' is not a kernel pointer.
 ///
 {
-    INTSTATUS status = IntKernVirtMemFetchQword(File + LIX_FIELD(Ungrouped, FileDentry), Dentry);
+    INTSTATUS status;
+
+    //
+    // Some callers legitimately invoke this helper with a NULL file pointer
+    // (for example, during transient exec/fork states). In those cases there
+    // is no dentry to read and treating this as an error just generates noisy
+    // logs without improving coverage.
+    //
+    if (0 == File)
+    {
+        if (NULL != Dentry)
+        {
+            *Dentry = 0;
+        }
+
+        return INT_STATUS_NOT_NEEDED_HINT;
+    }
+
+    if (NULL == Dentry)
+    {
+        return INT_STATUS_INVALID_PARAMETER_2;
+    }
+
+    status = IntKernVirtMemFetchQword(File + LIX_FIELD(Ungrouped, FileDentry), Dentry);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntKernVirtMemFetchQword failed with status: 0x%08x\n", status);
-        return status;
+        //
+        // This is a best-effort helper – a missing or unmapped dentry does
+        // not justify an error-level log. Downgrade to a warning so that we
+        // still have some diagnostics if path reconstruction systematically
+        // fails, without spamming the daemon logs under normal workloads.
+        //
+        TRACE("[LIX-FILE] IntKernVirtMemFetchQword(File=0x%016llx + FileDentry) failed: 0x%08x\n",
+              File, status);
+        *Dentry = 0;
+        return INT_STATUS_NOT_NEEDED_HINT;
     }
 
     if (!IS_KERNEL_POINTER_LIX(*Dentry))
     {
-        ERROR("[ERROR] The value of the dentry is not a linux-kernel pointer!\n");
-        return INT_STATUS_NOT_SUPPORTED;
+        TRACE("[LIX-FILE] The value of the dentry (0x%016llx) is not a linux-kernel pointer!\n",
+              *Dentry);
+        *Dentry = 0;
+        return INT_STATUS_NOT_NEEDED_HINT;
     }
 
     return INT_STATUS_SUCCESS;
@@ -397,24 +430,27 @@ IntLixFileGetPath(
     status = IntLixFileGetDentry(FileStructGva, &crtDentryGva);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntLixFileGetDentry failed for file %llx: 0x%08x\n", FileStructGva, status);
+        //
+        // 在 exec/fork 过渡阶段 file->f_path.dentry 可能暂不可用。此时直接返回提示，
+        // 不再继续解析路径，也不视为致命错误。
+        //
         return status;
     }
 
     status = IntKernVirtMemFetchQword(crtDentryGva + LIX_FIELD(Dentry, Parent), &parentDentry);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntKernVirtMemFetchQword failed for GVA 0x%016llx: 0x%08x\n",
+        TRACE("[LIX-FILE] Parent fetch failed for dentry 0x%016llx: 0x%08x\n",
               crtDentryGva + LIX_FIELD(Dentry, Parent), status);
-        return status;
+        return INT_STATUS_NOT_NEEDED_HINT;
     }
 
     status = IntKernVirtMemFetchQword(crtDentryGva + LIX_FIELD(Dentry, HashList) + sizeof(QWORD), &prevHashList);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntKernVirtMemFetchQword failed for GVA 0x%016llx: 0x%08x\n",
+        TRACE("[LIX-FILE] Hashlist fetch failed for dentry 0x%016llx: 0x%08x\n",
               crtDentryGva + LIX_FIELD(Dentry, HashList) + sizeof(QWORD), status);
-        return status;
+        return INT_STATUS_NOT_NEEDED_HINT;
     }
 
     if (!prevHashList && crtDentryGva == parentDentry)
@@ -598,7 +634,7 @@ IntLixGetFileName(
     status = IntLixFileGetDentry(FileStruct, &dentry);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntLixFileGetDentry failed for file %llx: 0x%08x\n", FileStruct, status);
+        TRACE("[LIX-FILE] IntLixFileGetDentry failed for file %llx: 0x%08x\n", FileStruct, status);
         return status;
     }
 

@@ -83,6 +83,16 @@ IntDriverUnloadHandler(
     _In_ void const *Detour
     );
 
+INTSTATUS
+IntLixDoInitModuleHandle(
+    _In_ void const *Detour
+    );
+
+INTSTATUS
+IntLixFreeModuleHandle(
+    _In_ void const *Detour
+    );
+
 KERNEL_DRIVER *
 IntDriverFindByAddress(
     _In_ QWORD Gva

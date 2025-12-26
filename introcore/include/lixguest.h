@@ -62,6 +62,8 @@ typedef enum LIX_STRUCTURE
 {
     lixStructureInfo = 0,           ///< The tag for #LIX_FIELD_INFO.
     lixStructureModule,             ///< The tag for #LIX_FIELD_MODULE.
+    lixStructureModuleKobject,      ///< The tag for #LIX_FIELD_MODULE_KOBJECT.
+    lixStructureKobject,            ///< The tag for #LIX_FIELD_KOBJECT.
     lixStructureBinprm,             ///< The tag for #LIX_FIELD_BINPRM.
     lixStructureVma,                ///< The tag for #LIX_FIELD_VMA.
     lixStructureDentry,             ///< The tag for #LIX_FIELD_DENTRY.
@@ -133,8 +135,22 @@ typedef enum _LIX_FIELD_MODULE
     lixFieldModuleCoreLayout,           ///< The offset of module.core_layout.
     lixFieldModuleInitLayout,           ///< The offset of module.init_layout.
     lixFieldModuleState,                ///< The offset of module.state.
+    lixFieldModuleMkobj,                ///< The offset of module.mkobj (struct module_kobject).
     lixFieldModuleEnd                   ///< The end of tags.
 } LIX_FIELD_MODULE;
+
+typedef enum
+{
+    lixFieldModuleKobjectKobj = 0,      ///< module_kobject.kobj
+    lixFieldModuleKobjectEnd
+} LIX_FIELD_MODULE_KOBJECT;
+
+typedef enum
+{
+    lixFieldKobjectName = 0,            ///< kobject.name (char *)
+    lixFieldKobjectParent,              ///< kobject.parent (struct kobject *)
+    lixFieldKobjectEnd
+} LIX_FIELD_KOBJECT;
 
 
 ///
@@ -341,6 +357,24 @@ typedef enum _LIX_FIELD_CRED
     lixFieldCredSizeof = 0,             ///< The value of sizeof(struct cred).
     lixFieldCredUsage,                  ///< The offset of cred.usage.
     lixFieldCredRcu,                    ///< The offset of cred.rcu.
+    lixFieldCredUid,                    ///< The offset of cred.uid.
+    lixFieldCredGid,                    ///< The offset of cred.gid.
+    lixFieldCredSuid,                   ///< The offset of cred.suid.
+    lixFieldCredSgid,                   ///< The offset of cred.sgid.
+    lixFieldCredEuid,                   ///< The offset of cred.euid.
+    lixFieldCredEgid,                   ///< The offset of cred.egid.
+    lixFieldCredFsuid,                  ///< The offset of cred.fsuid.
+    lixFieldCredFsgid,                  ///< The offset of cred.fsgid.
+    lixFieldCredSecureBits,             ///< The offset of cred.securebits.
+    lixFieldCredCapInheritable,         ///< The offset of cred.cap_inheritable.
+    lixFieldCredCapPermitted,           ///< The offset of cred.cap_permitted.
+    lixFieldCredCapEffective,           ///< The offset of cred.cap_effective.
+    lixFieldCredCapBset,                ///< The offset of cred.cap_bset.
+    lixFieldCredCapAmbient,             ///< The offset of cred.cap_ambient.
+    lixFieldCredSecurity,               ///< The offset of cred.security.
+    lixFieldCredUser,                   ///< The offset of cred.user.
+    lixFieldCredUserNs,                 ///< The offset of cred.user_ns.
+    lixFieldCredGroupInfo,              ///< The offset of cred.group_info.
     lixFieldCredEnd                     ///< The end of tags.
 } LIX_FIELD_CRED;
 
@@ -375,6 +409,73 @@ typedef enum _LIX_FIELD_UNGROUPED
     lixFieldUngroupedRunning,               ///< The value of the system_state.RUNNING.
     lixFieldUngroupedFilePath,              ///< The offset of file.f_path.
     lixFieldUngroupedSignalNrThreads,       ///< The offset of signal_struct.nr_threads.
+    // 调度相关 (现阶段未被 rootkit 模块使用, 但 CAMI 已导出, 这里补全部署枚举以保持一致)。
+    lixFieldUngroupedRqCfs,                 ///< The offset of rq.cfs.
+    lixFieldUngroupedCfsRqTasksTimeline,    ///< The offset of cfs_rq.tasks_timeline.
+    lixFieldUngroupedCfsRqCurr,             ///< The offset of cfs_rq.curr.
+    // Netfilter 相关辅助偏移:
+    //  - struct net::nf 字段偏移, 用于从 init_net 计算出 struct netns_nf 的基地址;
+    //  - struct netns_nf 中各协议族 hooks_* 数组的偏移;
+    //  - struct nf_hook_entries::hooks 偏移, 以及 struct nf_hook_entry 的 sizeof /
+    //    hook 字段偏移, 用于从 nf_hook_entries 中枚举出所有 hook 函数指针。
+    lixFieldUngroupedInitNetNfOffset,           ///< The offset of net.nf inside struct net.
+    lixFieldUngroupedNetnsNfHooksIpv4Offset,    ///< The offset of netns_nf.hooks_ipv4.
+    lixFieldUngroupedNetnsNfHooksIpv6Offset,    ///< The offset of netns_nf.hooks_ipv6.
+    lixFieldUngroupedNetnsNfHooksArpOffset,     ///< The offset of netns_nf.hooks_arp.
+    lixFieldUngroupedNetnsNfHooksBridgeOffset,  ///< The offset of netns_nf.hooks_bridge.
+    lixFieldUngroupedNetnsNfHooksDecnetOffset,  ///< The offset of netns_nf.hooks_decnet.
+    lixFieldUngroupedNfHookEntriesHooksOffset,  ///< The offset of nf_hook_entries.hooks.
+    lixFieldUngroupedNfHookEntrySize,           ///< The sizeof(struct nf_hook_entry).
+    lixFieldUngroupedNfHookEntryHookOffset,     ///< The offset of nf_hook_entry.hook.
+    // 静态/全局 seq_operations / file_operations 相对于 _stext 的偏移:
+    //  - tcp4_seq_ops / tcp6_seq_ops        (/proc/net/tcp, /proc/net/tcp6)
+    //  - udp_seq_ops / udp6_seq_ops         (/proc/net/udp, /proc/net/udp6)
+    //  - proc_modules_operations            (/proc/modules)
+    //  - proc_root_operations               (/proc 根目录)
+    lixFieldUngroupedTcp4SeqOpsOffset,          ///< (uintptr)&tcp4_seq_ops - (uintptr)&_stext.
+    lixFieldUngroupedTcp6SeqOpsOffset,          ///< (uintptr)&tcp6_seq_ops - (uintptr)&_stext.
+    lixFieldUngroupedUdpSeqOpsOffset,           ///< (uintptr)&udp_seq_ops - (uintptr)&_stext.
+    lixFieldUngroupedUdp6SeqOpsOffset,          ///< (uintptr)&udp6_seq_ops - (uintptr)&_stext.
+    lixFieldUngroupedProcModulesFopsOffset,     ///< (uintptr)&proc_modules_operations - (uintptr)&_stext.
+    lixFieldUngroupedProcRootFopsOffset,        ///< (uintptr)&proc_root_operations - (uintptr)&_stext.
+    //
+    // Socket DKOM (CV‑7) 相关辅助偏移:
+    //  - struct tcp_hashinfo::hashinfo.ehash / ehash_mask;
+    //  - struct inet_ehash_bucket / hlist_nulls_head / hlist_nulls_node 链表字段;
+    //  - struct udp_table::hash / mask 以及 struct udp_hslot::head;
+    //  - struct sock::__sk_common.skc_node/skc_nulls_node (用于从链表节点还原 sock 指针)。
+    //
+    lixFieldUngroupedTcpHashinfoEhashOffset,        ///< offsetof(tcp_hashinfo, hashinfo.ehash)
+    lixFieldUngroupedTcpHashinfoEhashMaskOffset,    ///< offsetof(tcp_hashinfo, hashinfo.ehash_mask)
+    lixFieldUngroupedInetEhashBucketSize,           ///< sizeof(struct inet_ehash_bucket)
+    lixFieldUngroupedInetEhashBucketChainOffset,    ///< offsetof(struct inet_ehash_bucket, chain)
+    lixFieldUngroupedHlistNullsHeadFirstOffset,     ///< offsetof(struct hlist_nulls_head, first)
+    lixFieldUngroupedHlistNullsNodeNextOffset,      ///< offsetof(struct hlist_nulls_node, next)
+
+    lixFieldUngroupedUdpTableHashOffset,            ///< offsetof(struct udp_table, hash)
+    lixFieldUngroupedUdpTableMaskOffset,            ///< offsetof(struct udp_table, mask)
+    lixFieldUngroupedUdpHslotHeadOffset,            ///< offsetof(struct udp_hslot, head)
+    lixFieldUngroupedUdpHslotSize,                  ///< sizeof(struct udp_hslot)
+    lixFieldUngroupedHlistHeadFirstOffset,          ///< offsetof(struct hlist_head, first)
+    lixFieldUngroupedHlistNodeNextOffset,           ///< offsetof(struct hlist_node, next)
+
+    lixFieldUngroupedSockSkcNodeOffset,             ///< offsetof(struct sock, __sk_common.skc_node)
+
+    //
+    // CV‑10: LSM hook 视图相关辅助偏移:
+    //  - sizeof(struct security_hook_heads) – 视作若干 struct list_head 的数组;
+    //  - struct list_head.next/prev – 遍历每个 hook 链表;
+    //  - struct security_hook_list.list / hook / lsm – 从链表节点还原 hook 条目、
+    //    提取回调函数地址和 LSM 名称。
+    //
+    lixFieldUngroupedSecurityHookHeadsSize,         ///< sizeof(struct security_hook_heads)
+    lixFieldUngroupedListHeadSize,                  ///< sizeof(struct list_head)
+    lixFieldUngroupedListHeadNextOffset,            ///< offsetof(struct list_head, next)
+    lixFieldUngroupedListHeadPrevOffset,            ///< offsetof(struct list_head, prev)
+    lixFieldUngroupedSecurityHookListListOffset,    ///< offsetof(struct security_hook_list, list)
+    lixFieldUngroupedSecurityHookListHookOffset,    ///< offsetof(struct security_hook_list, hook)
+    lixFieldUngroupedSecurityHookListLsmOffset,     ///< offsetof(struct security_hook_list, lsm)
+
     lixFieldUngroupedEnd                    ///< The end of tags.
 } LIX_FIELD_UNGROUPED;
 
@@ -394,6 +495,8 @@ typedef struct _LIX_OPAQUE_FIELDS
     {
         DWORD Info[lixFieldInfoEnd];                ///< Information about the current linux guest.
         DWORD Module[lixFieldModuleEnd];            ///< Information about the 'struct module'.
+        DWORD ModuleKobject[lixFieldModuleKobjectEnd]; ///< Information about 'struct module_kobject'.
+        DWORD Kobject[lixFieldKobjectEnd];            ///< Information about 'struct kobject'.
         DWORD Binprm[lixFieldBinprmEnd];            ///< Information about the 'struct linux_binprm'.
         DWORD Vma[lixFieldVmaEnd];                  ///< Information about the 'struct vm_area_struct'.
         DWORD Dentry[lixFieldDentryEnd];            ///< Information about the 'struct dentry'.

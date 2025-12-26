@@ -121,3 +121,6 @@ daemon/install_manifest.txt
 daemon/settings.json
 
 build*/
+
+# Large kernel images (keep out of git; too big for GitHub)
+cami/tools/linux/vmlinux-*

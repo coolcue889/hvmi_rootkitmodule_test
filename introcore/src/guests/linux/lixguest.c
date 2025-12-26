@@ -19,6 +19,7 @@
 #include "lixksym.h"
 #include "memcloak.h"
 #include "lixrootkit.h"
+#include "lixrk_detector.h"
 
 #include "linux/agents/agents_content.h"
 #include "detours_hypercall.h"
@@ -1417,9 +1418,10 @@ IntLixPatchHandler(
 
     list = gKernelDrivers.Head;
     bFound = FALSE;
+    KERNEL_DRIVER *pDriver = NULL;
     while (list != &gKernelDrivers)
     {
-        KERNEL_DRIVER *pDriver = CONTAINING_RECORD(list, KERNEL_DRIVER, Link);
+        pDriver = CONTAINING_RECORD(list, KERNEL_DRIVER, Link);
         list = list->Flink;
 
         if (pDriver->Lix.CoreLayout.Base <= patchGva &&
@@ -1442,6 +1444,90 @@ IntLixPatchHandler(
     {
         WARNING("[WARNING] Patch with size %d... We ignore it!\n", length);
         return INT_STATUS_SUCCESS;
+    }
+
+    //
+    // CV‑12 (简化版): 调试/追踪设施 patch 视图
+    //  - 当 ftrace/text_poke 导致某模块文本被 patch 时, 通知 rootkit 模块记录一次
+    //    “可疑调试/追踪 patch” 行为事件 (rkEventSuspiciousHook + RuleId="RK-TRACE-PATCH")。
+    //  - 目前仅关注来自非 kernel 模块的 patch, 以降低噪音; 是否进一步采用白名单策略
+    //    交由上层策略配置。
+    //
+    if (IntLixRootkitIsInitialized() && NULL != pDriver)
+    {
+        BOOLEAN isFtrace = (ActivePatch == &gLixGuest->ActivePatch[lixActivePatchFtrace]);
+        //
+        // Best-effort originator attribution:
+        // VMEXIT happens inside the shared in-guest vmcall helper, so RIP is not the real caller.
+        // Scan a small window on the current stack for a return address that maps to a kernel module,
+        // skipping detour page addresses.
+        //
+        KERNEL_DRIVER *pOriginatorDrv = NULL;
+        QWORD callerRip = 0;
+
+        BYTE stackBuf[0x100];
+        INTSTATUS st = IntKernVirtMemRead(gVcpu->Regs.Rsp, sizeof(stackBuf), stackBuf, NULL);
+        if (INT_SUCCESS(st))
+        {
+            const QWORD detourStart = gLixGuest->MmAlloc.Detour.Code.Address;
+            const QWORD detourLen   = gLixGuest->MmAlloc.Detour.Code.Length;
+
+            const QWORD *q = (const QWORD *)stackBuf;
+            const DWORD count = (DWORD)(sizeof(stackBuf) / sizeof(QWORD));
+
+            for (DWORD i = 0; i < count; i++)
+            {
+                const QWORD cand = q[i];
+
+                if (!IS_KERNEL_POINTER_LIX(cand))
+                {
+                    continue;
+                }
+
+                if (IN_RANGE_LEN(cand, detourStart, detourLen))
+                {
+                    continue;
+                }
+
+                KERNEL_DRIVER *pDrv = IntDriverFindByAddress(cand);
+                if (NULL == pDrv)
+                {
+                    continue;
+                }
+
+                if (pDrv->Lix.Initialized)
+                {
+                    if (!IN_RANGE_LEN(cand, pDrv->Lix.CoreLayout.Base, pDrv->Lix.CoreLayout.RoSize))
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    if (!IN_RANGE_LEN(cand, pDrv->Lix.InitLayout.Base, pDrv->Lix.InitLayout.Size))
+                    {
+                        continue;
+                    }
+                }
+
+                callerRip = cand;
+                pOriginatorDrv = pDrv;
+                break;
+            }
+        }
+
+        if (NULL == pOriginatorDrv)
+        {
+            (void)IntKernVirtMemFetchQword(gVcpu->Regs.Rsp, &callerRip);
+            if (0 == callerRip)
+            {
+                callerRip = gVcpu->Regs.Rip;
+            }
+
+            pOriginatorDrv = (0 != callerRip) ? IntDriverFindByAddress(callerRip) : NULL;
+        }
+
+        IntLixRootkitOnTracePatch(pDriver, pOriginatorDrv, patchGva, length, isFtrace);
     }
 
     status = IntKernVirtMemRead(address, length, ActivePatch->Data, NULL);
@@ -1665,6 +1751,9 @@ IntLixGuestInit(
         return status;
     }
 
+    // Ensure kernel cred protection is enabled so lixcred can build/check cred baselines.
+    gGuest.CoreOptions.Current |= INTRO_OPT_PROT_KM_CREDS;
+
     gGuest.GuestInitialized = TRUE;
 
     // Initialize the Linux rootkit monitoring subsystem. For now we only
@@ -1878,6 +1967,7 @@ IntLixGuestAllocateDeploy(
 {
     INTSTATUS status;
     LIX_HYPERCALL_PAGE *pHypercallPage = (LIX_HYPERCALL_PAGE *)(gLixDetours);
+    BYTE *pDetourCode = NULL;
 
     if (sizeof(*pHypercallPage) > gLixGuest->MmAlloc.Detour.Data.Length)
     {
@@ -1887,7 +1977,10 @@ IntLixGuestAllocateDeploy(
 
     if (sizeof(gLixDetours) > ((size_t)gLixGuest->MmAlloc.Detour.Code.Length + gLixGuest->MmAlloc.Detour.Data.Length))
     {
-        ERROR("[ERROR] Linux detours content size exceed %d bytes", gLixGuest->MmAlloc.Detour.Data.Length);
+        ERROR("[ERROR] Linux detours content size exceed allocated %u bytes (data=%u, code=%u)",
+              gLixGuest->MmAlloc.Detour.Data.Length + gLixGuest->MmAlloc.Detour.Code.Length,
+              gLixGuest->MmAlloc.Detour.Data.Length,
+              gLixGuest->MmAlloc.Detour.Code.Length);
         return INT_STATUS_NOT_SUPPORTED;
     }
 
@@ -1897,6 +1990,7 @@ IntLixGuestAllocateDeploy(
         return INT_STATUS_NOT_SUPPORTED;
     }
 
+    // 从 CAMI 提供的 Info 结构中读取 CredAltered 标志, 指示 binprm->cred 是否会被 LSM 改写。
     pHypercallPage->OsSpecificFields.Info.CredAltered = LIX_FIELD(Info, CredAltered);
 
     pHypercallPage->OsSpecificFields.Mm.FlagsOffset = LIX_FIELD(MmStruct, Flags);
@@ -1955,22 +2049,48 @@ IntLixGuestAllocateDeploy(
 
     TRACE("[LIXGUEST] Deployed detours data @0x%016llx.", gLixGuest->MmAlloc.Detour.Data.Address);
 
+    // The detours binary is laid out as:
+    //   [0..PAGE_SIZE)   : hypercall page (.detours), padded to one page
+    //   [PAGE_SIZE..end) : detours code (.text), page-aligned by linker script
+    //
+    // The code part may span more than one page; pad it to the allocated code size.
+    const DWORD dataLen = gLixGuest->MmAlloc.Detour.Data.Length;
+    const DWORD codeLen = gLixGuest->MmAlloc.Detour.Code.Length;
+    const size_t detoursSize = sizeof(gLixDetours);
+    const size_t codeBlobLen = (detoursSize > dataLen) ? (detoursSize - dataLen) : 0;
+
+    pDetourCode = HpAllocWithTag(codeLen, IC_TAG_ALLOC);
+    if (NULL == pDetourCode)
+    {
+        return INT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    memzero(pDetourCode, codeLen);
+
+    if (0 != codeBlobLen)
+    {
+        memcpy(pDetourCode, gLixDetours + dataLen, MIN(codeBlobLen, codeLen));
+    }
+
     status = IntMemClkCloakRegion(gLixGuest->MmAlloc.Detour.Code.Address,
                                   0,
                                   gLixGuest->MmAlloc.Detour.Code.Length,
                                   MEMCLOAK_OPT_APPLY_PATCH,
                                   NULL,
-                                  gLixDetours + gLixGuest->MmAlloc.Detour.Data.Length,
+                                  pDetourCode,
                                   NULL,
                                   &gLixGuest->MmAlloc.Detour.Code.HookObject);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntMemClkCloakRegion failed for 0x%016llx (%d bytes) with status: 0x%08x\n",
               gLixGuest->MmAlloc.Detour.Code.Address, gLixGuest->MmAlloc.Detour.Code.Length, status);
+        HpFreeAndNullWithTag(&pDetourCode, IC_TAG_ALLOC);
         return status;
     }
 
     TRACE("[LIXGUEST] Deployed detours code @0x%016llx.", gLixGuest->MmAlloc.Detour.Code.Address);
+
+    HpFreeAndNullWithTag(&pDetourCode, IC_TAG_ALLOC);
 
     return INT_STATUS_SUCCESS;
 }
@@ -2057,16 +2177,21 @@ IntLixGuestAllocateFill(
     TRACE("[LIXGUEST] Allocated guest virtual memory for detours data @ 0x%016llx (0x%x bytes)\n",
           gLixGuest->MmAlloc.Detour.Data.Address, gLixGuest->MmAlloc.Detour.Data.Length);
 
-    gLixGuest->MmAlloc.Detour.Code.Address = pRegs->R8 + PAGE_SIZE;
-    gLixGuest->MmAlloc.Detour.Code.Length = PAGE_SIZE;
+    const DWORD detourDataLen = PAGE_SIZE;
+    const size_t detoursSize = sizeof(gLixDetours);
+    const size_t detourCodeSize = (detoursSize > detourDataLen) ? (detoursSize - detourDataLen) : 0;
+    const DWORD detourCodeLen = (DWORD)ALIGN_UP(detourCodeSize, PAGE_SIZE);
+
+    gLixGuest->MmAlloc.Detour.Code.Address = pRegs->R8 + detourDataLen;
+    gLixGuest->MmAlloc.Detour.Code.Length = detourCodeLen;
 
     TRACE("[LIXGUEST] Allocated guest virtual memory for detours code @ 0x%016llx (0x%x bytes)\n",
           gLixGuest->MmAlloc.Detour.Code.Address, gLixGuest->MmAlloc.Detour.Code.Length);
 
     gLixGuest->MmAlloc.Detour.Initialized = TRUE;
 
-    gLixGuest->MmAlloc.Agent.Address = pRegs->R8 + PAGE_SIZE * 2;
-    gLixGuest->MmAlloc.Agent.Length = PAGE_SIZE;
+    gLixGuest->MmAlloc.Agent.Address = pRegs->R8 + detourDataLen + detourCodeLen;
+    gLixGuest->MmAlloc.Agent.Length = (DWORD)ALIGN_UP(sizeof(gLixAgents), PAGE_SIZE);
     TRACE("[LIXGUEST] Allocated guest virtual memory for agent code @ 0x%016llx (0x%x bytes)\n",
           gLixGuest->MmAlloc.Agent.Address, gLixGuest->MmAlloc.Agent.Length);
 
@@ -2434,6 +2559,19 @@ IntLixGuestInitAgentCompletion(
         return INT_STATUS_NOT_NEEDED_HINT;
     }
 
+    //
+    // 为避免策略/默认配置中残留的用户态保护选项在启动阶段引入不稳定，这里仅清除
+    // Linux 来宾的所有 UM 保护相关标志：
+    //   - INTRO_OPT_ENABLE_UM_PROTECTION 聚合标志（包含 PROT_UM_* 与 DPI_*）。
+    //
+    // 注意：不再修改 INTRO_OPT_IN_GUEST_PT_FILTER，保持 in‑guest PT filter 行为
+    // 与之前测试版本一致，仅在需要时单独分析页表过滤链路。
+    //
+    gGuest.CoreOptions.Current &=
+        ~(INTRO_OPT_ENABLE_UM_PROTECTION);
+    gGuest.CoreOptions.Original &=
+        ~(INTRO_OPT_ENABLE_UM_PROTECTION);
+
     IntPauseVcpus();
 
     // Clear the stack to remove any addresses that may have been save by the kernel
@@ -2465,6 +2603,16 @@ IntLixGuestInitAgentCompletion(
         IntGuestSetIntroErrorState(intErrGuestStructureNotFound, NULL);
         goto _exit;
     }
+
+    //
+    // CV-4 冷启动物理补全:
+    //  - 在 gKernelDrivers 已由 modules 链表收敛后，扫描模块映射区以识别
+    //    “HVMI 启动前已被 DKOM 隐藏”的模块，并补充进 CV-4 物理视图。
+    //
+    // NOTE: 该扫描依赖 SystemCr3 已解析为页对齐的物理地址，因此只能在
+    // IntLixGuestNew 解析 PGD 之后的阶段调用；agent completion 时满足该条件。
+    //
+    (void)IntLixRkColdStartModulePhysicalFixup();
 
     status = IntLixApiHookAll();
     if (!INT_SUCCESS(status))
@@ -2522,6 +2670,12 @@ IntLixGuestAllocate(
     LIX_AGENT_INIT_ARGS *pArgs = pHandler->Args.Content;
 
     pArgs->Allocate.PerCpuLength = (QWORD)gGuest.CpuCount * PAGE_SIZE;
+    const size_t detoursSize = sizeof(gLixDetours);
+    const size_t detourCodeSize = (detoursSize > PAGE_SIZE) ? (detoursSize - PAGE_SIZE) : 0;
+
+    pArgs->Allocate.ModuleLength = (QWORD)PAGE_SIZE
+        + (QWORD)ALIGN_UP(detourCodeSize, PAGE_SIZE)
+        + (QWORD)ALIGN_UP(sizeof(gLixAgents), PAGE_SIZE);
 
     status = IntLixAgentInject(lixAgTagInit, IntLixGuestInitAgentHypercall, IntLixGuestInitAgentCompletion);
     if (!INT_SUCCESS(status))

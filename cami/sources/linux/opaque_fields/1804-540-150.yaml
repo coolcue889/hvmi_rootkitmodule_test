@@ -36,6 +36,12 @@ fields: !opaque_structures
             CoreLayoutOffset: 0x0180
             InitLayoutOffset: 0x01d0
             StateOffset: 0x0000
+            MkobjOffset: 0x0050
+        ModuleKobject: !opaque_fields
+            KobjOffset: 0x0000
+        Kobject: !opaque_fields
+            NameOffset: 0x0000
+            ParentOffset: 0x0018
         Binprm: !opaque_fields
             Sizeof: 0x0188
             MmOffset: 0x0010
@@ -134,6 +140,24 @@ fields: !opaque_structures
             Sizeof: 0x00a8
             UsageOffset: 0x0000
             RcuOffset: 0x0098
+            UidOffset: 0x0004
+            GidOffset: 0x0008
+            SuidOffset: 0x000c
+            SgidOffset: 0x0010
+            EuidOffset: 0x0014
+            EgidOffset: 0x0018
+            FsuidOffset: 0x001c
+            FsgidOffset: 0x0020
+            SecureBitsOffset: 0x0024
+            CapInheritableOffset: 0x0028
+            CapPermittedOffset: 0x0030
+            CapEffectiveOffset: 0x0038
+            CapBsetOffset: 0x0040
+            CapAmbientOffset: 0x0048
+            SecurityOffset: 0x0078
+            UserOffset: 0x0080
+            UserNsOffset: 0x0088
+            GroupInfoOffset: 0x0090
         NsProxy: !opaque_fields
             CountOffset: 0x0000
             UtsOffset: 0x0008
@@ -152,9 +176,59 @@ fields: !opaque_structures
             RqCfsOffset: 0x0100
             CfsRqTasksTimelineOffset: 0x0038
             CfsRqCurrOffset: 0x0048
+            InitNetNfOffset: 0x0a20
+            NetnsNfHooksIpv4Offset: 0x0080
+            NetnsNfHooksIpv6Offset: 0x00a8
+            NetnsNfHooksArpOffset: 0x00d0
+            NetnsNfHooksBridgeOffset: 0x00e8
+            NetnsNfHooksDecnetOffset: 0x0110
+            NfHookEntriesHooksOffset: 0x0008
+            NfHookEntrySize: 0x0010
+            NfHookEntryHookOffset: 0x0000
+            Tcp4SeqOpsOffset: 0x115c500
+            Tcp6SeqOpsOffset: 0x1163c00
+            UdpSeqOpsOffset: 0x115c8a0
+            Udp6SeqOpsOffset: 0x1163940
+            ProcModulesFopsOffset: 0x1059900
+            ProcRootFopsOffset: 0x1071b40
+            TcpHashinfoEhashOffset: 0x0000
+            TcpHashinfoEhashMaskOffset: 0x0010
+            InetEhashBucketSize: 0x0008
+            InetEhashBucketChainOffset: 0x0000
+            HlistNullsHeadFirstOffset: 0x0000
+            HlistNullsNodeNextOffset: 0x0000
+            UdpTableHashOffset: 0x0000
+            UdpTableMaskOffset: 0x0010
+            UdpHslotHeadOffset: 0x0000
+            UdpHslotSize: 0x0010
+            HlistHeadFirstOffset: 0x0000
+            HlistNodeNextOffset: 0x0000
+            SockSkcNodeOffset: 0x0068
+            SecurityHookHeadsSize: 0x0708
+            ListHeadSize: 0x0010
+            ListHeadNextOffset: 0x0000
+            ListHeadPrevOffset: 0x0008
+            SecurityHookListListOffset: 0x0000
+            SecurityHookListHookOffset: 0x0018
+            SecurityHookListLsmOffset: 0x0020
 hooks:
     - !intro_update_lix_hook
         name: commit_creds
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: kallsyms_lookup_name
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: nf_register_net_hook
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: nf_unregister_net_hook
         handler: 0
         skip_on_boot: 0
 
@@ -170,6 +244,16 @@ hooks:
 
     - !intro_update_lix_hook
         name: module_param_sysfs_remove
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: do_init_module
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: free_module
         handler: 0
         skip_on_boot: 0
 
@@ -249,6 +333,36 @@ hooks:
         skip_on_boot: 0
 
     - !intro_update_lix_hook
+        name: register_ftrace_function
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: unregister_ftrace_function
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: register_kprobe
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: unregister_kprobe
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: register_kretprobe
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: unregister_kretprobe
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
         name: panic
         handler: 0
         skip_on_boot: 0
@@ -265,6 +379,16 @@ hooks:
 
     - !intro_update_lix_hook
         name: mprotect_fixup
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: __x64_sys_bpf
+        handler: 0
+        skip_on_boot: 0
+
+    - !intro_update_lix_hook
+        name: __x64_sys_getdents64
         handler: 0
         skip_on_boot: 0
 

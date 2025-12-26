@@ -8,6 +8,12 @@
 #include "intronet.h"
 #include "lixprocess.h"
 
+//
+// 限制单次 FD 枚举的最大文件描述符数量, 以避免异常大的 fdtable 带来过高开销。
+// 该上限同时被 lixnet.c 和 CV‑7 (lixrk_views.c) 复用。
+//
+#define LIX_FDTABLE_MAX_FDS_CAP     2048u
+
 
 typedef void
 (*PFUNC_IterateConnectionsCallback)(

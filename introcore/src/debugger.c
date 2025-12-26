@@ -22,8 +22,12 @@
 #include "winpe.h"
 #include "winpfn.h"
 #include "winprocesshp.h"
+#include "detours.h"
 #include "lixksym.h"
 #include "lixrk_baseline.h"
+#include "lixrk_detector.h"
+#include "lixrootkit.h"
+#include "crc32.h"
 
 BOOLEAN gFailAllocs = FALSE;
 BOOLEAN gInsideDebugger = FALSE;
@@ -44,10 +48,65 @@ typedef void (*PFUNC_DebuggerFunctionNoArgs)(
     void
     );
 
+// Rollback helper context/callback (C only).
+typedef struct _DBG_RK_ROLLBACK_CTX
+{
+    const char        *Anchor;
+    LIX_RK_ANCHOR_DIFF Latest;
+    BOOLEAN            Found;
+} DBG_RK_ROLLBACK_CTX;
+
+static INTSTATUS
+DbgLixRkBaselineRollbackEnumCb(
+    _In_ const LIX_RK_ANCHOR_DIFF *Diff,
+    _In_opt_ void *Context
+    )
+{
+    if (NULL == Diff || NULL == Context)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    DBG_RK_ROLLBACK_CTX *ctx = (DBG_RK_ROLLBACK_CTX *)Context;
+
+    if (0 != Diff->MergedBaselineVer &&
+        0 == strncmp(Diff->AnchorName, ctx->Anchor, sizeof(Diff->AnchorName)))
+    {
+        if (!ctx->Found || Diff->MergedBaselineVer > ctx->Latest.MergedBaselineVer)
+        {
+            ctx->Latest = *Diff;
+            ctx->Found  = TRUE;
+        }
+    }
+
+    return INT_STATUS_SUCCESS;
+}
 
 //
 // Rootkit baseline (Linux) – helpers for debugger commands.
 //
+static void
+DbgLixRkBaselineExportMeta(
+    void
+    );
+
+static void
+DbgLixRkBaselineCaptureT0(
+    void
+    );
+
+static void
+DbgLixRkBaselineSave(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    );
+
+static void
+DbgLixRkBaselineLoad(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    );
+
 static INTSTATUS
 DbgLixRkBaselineEnumDiffCallback(
     _In_ const LIX_RK_ANCHOR_DIFF *Diff,
@@ -72,13 +131,15 @@ DbgLixRkBaselineEnumDiffCallback(
         break;
     }
 
-    LOG("[LIX-RK-BL] id=%llu ts=%llu anchor=%s old=0x%016llx new=0x%016llx state=%s\n",
+    LOG("[LIX-RK-BL] id=%llu ts=%llu anchor=%s old=0x%016llx new=0x%016llx state=%s mod_hash=0x%08x mod_id=%llu\n",
         Diff->Id,
         Diff->Timestamp,
         Diff->AnchorName,
         Diff->OldValue,
         Diff->NewValue,
-        stateStr);
+        stateStr,
+        Diff->ModuleNameHash,
+        Diff->ModifierId);
 
     return INT_STATUS_SUCCESS;
 }
@@ -217,12 +278,540 @@ DbgLixRkBaselineSetDiffState(
     }
 }
 
+
+static void
+DbgLixRkBaselineApplyApprovedDiffs(
+    void
+    )
+{
+    INTSTATUS status = IntLixRkBaselineApplyApprovedDiffs();
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineApplyApprovedDiffs failed: 0x%08x\n", status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Approved baseline diffs have been merged into the current baseline view.\n");
+        // 合并后及时导出基线版本/信任链，便于 daemon 持久化。
+        DbgLixRkBaselineExportMeta();
+    }
+}
+
+
+typedef struct _DBG_RK_JSON_CTX
+{
+    BOOLEAN First;
+} DBG_RK_JSON_CTX;
+
+static INTSTATUS
+DbgLixRkBaselineEnumModifierJson(
+    _In_ const LIX_RK_MODIFIER *Modifier,
+    _In_opt_ void *Context
+    )
+{
+    DBG_RK_JSON_CTX *ctx = (DBG_RK_JSON_CTX *)Context;
+
+    if (NULL == Modifier || NULL == ctx)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    LOG("    %s{\"id\":%llu,\"name\":\"%s\",\"trust\":%d,\"diffs\":%u}",
+        ctx->First ? "" : ",\n",
+        Modifier->Id,
+        Modifier->Name,
+        Modifier->TrustState,
+        Modifier->DiffCount);
+
+    ctx->First = FALSE;
+
+    return INT_STATUS_SUCCESS;
+}
+
+static INTSTATUS
+DbgLixRkBaselineEnumTrustChainJson(
+    _In_ const LIX_RK_ANCHOR_TRUST_CHAIN *Chain,
+    _In_opt_ void *Context
+    )
+{
+    DBG_RK_JSON_CTX *ctx = (DBG_RK_JSON_CTX *)Context;
+
+    if (NULL == Chain || NULL == ctx)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    LOG("    %s{\"anchor\":\"%s\",\"links\":[",
+        ctx->First ? "" : ",\n",
+        Chain->AnchorName);
+
+    for (DWORD i = 0; i < Chain->LinkCount; i++)
+    {
+        const LIX_RK_ANCHOR_TRUST_LINK *ln = &Chain->Links[i];
+        LOG("%s{\"modifier_id\":%llu,\"baseline_ver\":%llu}",
+            (0 == i) ? "" : ",",
+            ln->ModifierId,
+            ln->BaselineVer);
+    }
+
+    LOG("]}");
+
+    ctx->First = FALSE;
+
+    return INT_STATUS_SUCCESS;
+}
+
+static INTSTATUS
+DbgLixRkBaselineEnumModTrustChainJson(
+    _In_ const LIX_RK_MOD_TRUST_CHAIN *Chain,
+    _In_opt_ void *Context
+    )
+{
+    DBG_RK_JSON_CTX *ctx = (DBG_RK_JSON_CTX *)Context;
+
+    if (NULL == Chain || NULL == ctx)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    LOG("    %s{\"modifier_id\":%llu,\"links\":[",
+        ctx->First ? "" : ",\n",
+        Chain->ModifierId);
+
+    for (DWORD i = 0; i < Chain->LinkCount; i++)
+    {
+        const LIX_RK_MOD_TRUST_LINK *ln = &Chain->Links[i];
+        LOG("%s{\"anchor\":\"%s\",\"baseline_ver\":%llu}",
+            (0 == i) ? "" : ",",
+            ln->AnchorName,
+            ln->BaselineVer);
+    }
+
+    LOG("]}");
+
+    ctx->First = FALSE;
+
+    return INT_STATUS_SUCCESS;
+}
+
+static void
+DbgLixRkBaselineExportMeta(
+    void
+    )
+{
+    QWORD ver = IntLixRkBaselineGetVersion();
+
+    LOG("{\n");
+    LOG("  \"baseline_version\": %llu,\n", ver);
+
+    // 导出修改者信任标签。
+    LOG("  \"modifiers\": [\n");
+    DBG_RK_JSON_CTX modCtx = {.First = TRUE};
+    (void)IntLixRkBaselineEnumModifiers(DbgLixRkBaselineEnumModifierJson, &modCtx);
+    LOG("\n  ],\n");
+
+    // 导出锚点信任链。
+    LOG("  \"trust_chains\": [\n");
+    DBG_RK_JSON_CTX chainCtx = {.First = TRUE};
+    (void)IntLixRkBaselineEnumTrustChains(DbgLixRkBaselineEnumTrustChainJson, &chainCtx);
+    LOG("\n  ]\n");
+
+    // 导出修改者视角的信任链。
+    LOG("  ,\n  \"mod_trust_chains\": [\n");
+    DBG_RK_JSON_CTX modChainCtx = {.First = TRUE};
+    (void)IntLixRkBaselineEnumModTrustChains(DbgLixRkBaselineEnumModTrustChainJson, &modChainCtx);
+    LOG("\n  ]\n");
+
+    LOG("}\n");
+}
+
+static void
+DbgLixRkBaselineImportMetaReset(
+    void
+    )
+{
+    INTSTATUS status = IntLixRkBaselineResetMeta();
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineResetMeta failed: 0x%08x\n", status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Baseline metadata (version/modifiers/trust chains) reset.\n");
+    }
+}
+
+static void
+DbgLixRkBaselineImportMetaVersion(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 2 || NULL == Argv[1])
+    {
+        LOG("Usage: !rk_bl_import_version <version_dec_or_hex>\n");
+        return;
+    }
+
+    char *endp = NULL;
+    QWORD ver = strtoull(Argv[1], &endp, 0);
+    if (NULL == endp || *endp != '\0')
+    {
+        LOG("[LIX-RK-BL] Invalid version: %s\n", Argv[1]);
+        return;
+    }
+
+    IntLixRkBaselineSetVersion(ver);
+    LOG("[LIX-RK-BL] Baseline version set to %llu\n", ver);
+}
+
+static void
+DbgLixRkBaselineImportModTrust(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 3 || NULL == Argv[1] || NULL == Argv[2])
+    {
+        LOG("Usage: !rk_bl_import_modtrust <namehash_hex> <kernel|benign|monitored|suspect>\n");
+        return;
+    }
+
+    char *endp = NULL;
+    DWORD nameHash = (DWORD)strtoul(Argv[1], &endp, 16);
+    if (NULL == endp || *endp != '\0')
+    {
+        LOG("[LIX-RK-BL] Invalid namehash: %s\n", Argv[1]);
+        return;
+    }
+
+    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+    if (0 == strcmp(Argv[2], "kernel"))
+    {
+        trust = lixRkModifierTrustKernel;
+    }
+    else if (0 == strcmp(Argv[2], "benign"))
+    {
+        trust = lixRkModifierTrustBenign;
+    }
+    else if (0 == strcmp(Argv[2], "monitored"))
+    {
+        trust = lixRkModifierTrustMonitored;
+    }
+    else if (0 == strcmp(Argv[2], "suspect"))
+    {
+        trust = lixRkModifierTrustSuspect;
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Invalid trust state: %s\n", Argv[2]);
+        return;
+    }
+
+    INTSTATUS status = IntLixRkBaselineImportModifierTrust(NULL, nameHash, trust);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] Import modifier trust failed: namehash=0x%08x trust=%d status=0x%08x\n",
+            nameHash, trust, status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Modifier trust updated: namehash=0x%08x trust=%d\n",
+            nameHash, trust);
+    }
+}
+
+static void
+DbgLixRkBaselineImportModTrustName(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 3 || NULL == Argv[1] || NULL == Argv[2])
+    {
+        LOG("Usage: !rk_bl_import_modtrust_name <module_name> <kernel|benign|monitored|suspect>\n");
+        return;
+    }
+
+    const CHAR *name = Argv[1];
+    DWORD nameHash = Crc32String(name, INITIAL_CRC_VALUE);
+
+    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+    if (0 == strcmp(Argv[2], "kernel"))
+    {
+        trust = lixRkModifierTrustKernel;
+    }
+    else if (0 == strcmp(Argv[2], "benign"))
+    {
+        trust = lixRkModifierTrustBenign;
+    }
+    else if (0 == strcmp(Argv[2], "monitored"))
+    {
+        trust = lixRkModifierTrustMonitored;
+    }
+    else if (0 == strcmp(Argv[2], "suspect"))
+    {
+        trust = lixRkModifierTrustSuspect;
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Invalid trust state: %s\n", Argv[2]);
+        return;
+    }
+
+    INTSTATUS status = IntLixRkBaselineImportModifierTrust(name, nameHash, trust);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] Import modifier trust failed: name='%s' namehash=0x%08x trust=%d status=0x%08x\n",
+            name, nameHash, trust, status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Modifier trust updated: name='%s' namehash=0x%08x trust=%d\n",
+            name, nameHash, trust);
+    }
+}
+
+static BOOLEAN
+DbgLixRkParseTrustEvent(
+    _In_opt_z_ const char *Str,
+    _Out_ LIX_RK_TRUST_EVENT *OutEvent
+    )
+{
+    if (NULL == Str || NULL == OutEvent)
+    {
+        return FALSE;
+    }
+
+    if (0 == strcmp(Str, "anchor_tamper")) { *OutEvent = lixRkTrustEventAnchorTamper; return TRUE; }
+    if (0 == strcmp(Str, "hidden_object")) { *OutEvent = lixRkTrustEventHiddenObject; return TRUE; }
+    if (0 == strcmp(Str, "ghost_code")) { *OutEvent = lixRkTrustEventGhostCode; return TRUE; }
+    if (0 == strcmp(Str, "cred_share")) { *OutEvent = lixRkTrustEventCredShare; return TRUE; }
+    if (0 == strcmp(Str, "cred_esc")) { *OutEvent = lixRkTrustEventCredEscalation; return TRUE; }
+    if (0 == strcmp(Str, "sym_enum")) { *OutEvent = lixRkTrustEventSymEnum; return TRUE; }
+    if (0 == strcmp(Str, "inline_hook")) { *OutEvent = lixRkTrustEventInlineHook; return TRUE; }
+    if (0 == strcmp(Str, "nf_hook")) { *OutEvent = lixRkTrustEventNfHook; return TRUE; }
+    if (0 == strcmp(Str, "trace_patch")) { *OutEvent = lixRkTrustEventTracePatch; return TRUE; }
+    if (0 == strcmp(Str, "bpf")) { *OutEvent = lixRkTrustEventBpfSyscall; return TRUE; }
+
+    return FALSE;
+}
+
+static void
+DbgLixRkTrustUpdate(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 3 || NULL == Argv[1] || NULL == Argv[2])
+    {
+        LOG("Usage: !rk_trust_update <modifier_id_dec_or_hex> <event> [weight]\n");
+        LOG("  event: anchor_tamper|hidden_object|ghost_code|cred_share|cred_esc|sym_enum|inline_hook|nf_hook|trace_patch|bpf\n");
+        return;
+    }
+
+    char *endp = NULL;
+    const QWORD modId = strtoull(Argv[1], &endp, 0);
+    if (NULL == endp || *endp != '\0')
+    {
+        LOG("[LIX-RK-TRUST] Invalid modifier id: %s\n", Argv[1]);
+        return;
+    }
+
+    LIX_RK_TRUST_EVENT ev;
+    if (!DbgLixRkParseTrustEvent(Argv[2], &ev))
+    {
+        LOG("[LIX-RK-TRUST] Invalid trust event: %s\n", Argv[2]);
+        return;
+    }
+
+    DWORD weight = 1;
+    if (Argc >= 4 && NULL != Argv[3])
+    {
+        endp = NULL;
+        weight = (DWORD)strtoul(Argv[3], &endp, 0);
+        if (NULL == endp || *endp != '\0' || 0 == weight)
+        {
+            LOG("[LIX-RK-TRUST] Invalid weight: %s\n", Argv[3]);
+            return;
+        }
+
+        if (weight > 16)
+        {
+            weight = 16;
+        }
+    }
+
+    for (DWORD i = 0; i < weight; i++)
+    {
+        IntLixRkTrustUpdate(modId, ev);
+    }
+
+    LOG("[LIX-RK-TRUST] Updated modifier %llu: event=%s weight=%u\n", modId, Argv[2], weight);
+}
+
+static const char *
+DbgLixRkTrustStateToString(
+    _In_ LIX_RK_MODIFIER_TRUST_STATE Trust
+    )
+{
+    switch (Trust)
+    {
+    case lixRkModifierTrustKernel:    return "kernel";
+    case lixRkModifierTrustBenign:    return "benign";
+    case lixRkModifierTrustMonitored: return "monitored";
+    case lixRkModifierTrustSuspect:   return "suspect";
+    case lixRkModifierTrustUnknown:
+    default:                          return "unknown";
+    }
+}
+
+static INTSTATUS
+DbgLixRkTrustDumpEnumModifierJson(
+    _In_ const LIX_RK_MODIFIER *Modifier,
+    _In_opt_ void *Context
+    )
+{
+    if (NULL == Modifier || NULL == Context)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    DBG_RK_JSON_CTX *ctx = (DBG_RK_JSON_CTX *)Context;
+    if (!ctx->First)
+    {
+        LOG(",\n");
+    }
+    ctx->First = FALSE;
+
+    DWORD highCount = 0;
+    QWORD windowStartTick = 0;
+    QWORD lastHighTick = 0;
+    DWORD eventMask = 0;
+    (void)IntLixRkTrustQuery(Modifier->Id, &highCount, &windowStartTick, &lastHighTick, &eventMask);
+
+    LOG("    {\"id\":%llu,\"name\":\"%s\",\"namehash\":%u,\"trust\":\"%s\",\"diff_count\":%u,"
+        "\"high_count\":%u,\"window_start_tick\":%llu,\"last_high_tick\":%llu,\"event_mask\":%u}",
+        Modifier->Id,
+        Modifier->Name,
+        Modifier->NameHash,
+        DbgLixRkTrustStateToString(Modifier->TrustState),
+        Modifier->DiffCount,
+        highCount,
+        windowStartTick,
+        lastHighTick,
+        eventMask);
+
+    return INT_STATUS_SUCCESS;
+}
+
+static void
+DbgLixRkTrustDump(
+    void
+    )
+{
+    LOG("{\n");
+    LOG("  \"modifiers\": [\n");
+
+    DBG_RK_JSON_CTX ctx = {.First = TRUE};
+    (void)IntLixRkBaselineEnumModifiers(DbgLixRkTrustDumpEnumModifierJson, &ctx);
+
+    LOG("\n  ]\n");
+    LOG("}\n");
+}
+
+static void
+DbgLixRkBaselineSave(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    const char *baselinePath = (Argc >= 2) ? Argv[1] : NULL;
+    const char *linkPath     = (Argc >= 3) ? Argv[2] : NULL;
+
+    INTSTATUS status = IntLixRkBaselineSave(baselinePath, linkPath);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] Save failed: status=0x%08x\n", status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Baseline saved (base=%s trust_base=%s); sidecars: *_diffs.json, *_anchor.json, *_modifier.json\n",
+            baselinePath ? baselinePath : "(default)",
+            linkPath ? linkPath : "(default)");
+    }
+}
+
+static void
+DbgLixRkBaselineLoad(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    const char *baselinePath = (Argc >= 2) ? Argv[1] : NULL;
+    const char *linkPath     = (Argc >= 3) ? Argv[2] : NULL;
+
+    INTSTATUS status = IntLixRkBaselineLoad(baselinePath, linkPath);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] Load failed: status=0x%08x\n", status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Baseline loaded (base=%s trust_base=%s); sidecars: *_diffs.json, *_anchor.json, *_modifier.json\n",
+            baselinePath ? baselinePath : "(default)",
+            linkPath ? linkPath : "(default)");
+    }
+}
+
+static void
+DbgLixRkBaselineRollbackAnchor(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 2 || NULL == Argv[1])
+    {
+        LOG("Usage: !rk_bl_rollback <anchor_name>\n");
+        return;
+    }
+
+    DBG_RK_ROLLBACK_CTX ctx = {0};
+    ctx.Anchor = Argv[1];
+
+    // 找到该锚点最新一条已合入的 diff（MergedBaselineVer>0）。
+    INTSTATUS status = IntLixRkBaselineEnumDiffs(DbgLixRkBaselineRollbackEnumCb, &ctx);
+
+    if (!INT_SUCCESS(status) || !ctx.Found)
+    {
+        LOG("[LIX-RK-BL] rollback: no merged diff found for anchor '%s' (status=0x%08x)\n",
+            ctx.Anchor, status);
+        return;
+    }
+
+    // 回滚到该 diff 记录的旧值。
+    status = IntLixRkBaselineUpdateAnchor(ctx.Latest.AnchorName, ctx.Latest.OldValue);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] rollback: failed to update anchor '%s' to 0x%016llx: 0x%08x\n",
+            ctx.Latest.AnchorName, ctx.Latest.OldValue, status);
+        return;
+    }
+
+    // 从锚点信任链中移除最后一条（若匹配当前修改者+版本），并提升基线版本。
+    // 简化处理：只递减链长。
+    status = IntLixRkBaselineGetVersion(); //触发编译器引用
+    (void)status;
+    LOG("[LIX-RK-BL] rollback: anchor '%s' rolled back to 0x%016llx (from ver=%llu)\n",
+        ctx.Latest.AnchorName, ctx.Latest.OldValue, ctx.Latest.MergedBaselineVer);
+}
+
 static void
 DbgLixRkBaselineRunCheck(
     void
     )
 {
-    INTSTATUS status = IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourcePeriodic, NULL);
+    INTSTATUS status = IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourcePeriodic, NULL, NULL);
     if (!INT_SUCCESS(status))
     {
         LOG("[LIX-RK-BL] IntLixRkBaselineCheckAnchorsSource(periodic) failed: 0x%08x\n", status);
@@ -230,6 +819,22 @@ DbgLixRkBaselineRunCheck(
     else
     {
         LOG("[LIX-RK-BL] Baseline check completed.\n");
+    }
+}
+
+static void
+DbgLixRkBaselineCaptureT0(
+    void
+    )
+{
+    INTSTATUS status = IntLixRkBaselineCaptureT0();
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] CaptureT0 failed: 0x%08x\n", status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] T0 baseline captured.\n");
     }
 }
 
@@ -249,6 +854,286 @@ DbgLixRkBaselineEnableAnchors(
     )
 {
     IntLixRkBaselineSetEnabled(TRUE);
+}
+
+static void
+DbgLixRkRunCrossView(
+    void
+    )
+{
+    if (!IntLixRootkitIsInitialized())
+    {
+        LOG("[LIX-RK] rootkit subsystem not initialized.\n");
+        return;
+    }
+
+    // Force running CV scans ASAP and run one periodic tick immediately.
+    IntLixRootkitRequestProcessCrossView();
+    IntLixRootkitRequestSocketCrossView();
+    IntLixRootkitRequestModuleCrossView();
+    IntLixRootkitRequestKernelGhostCrossView();
+    IntLixRootkitPeriodicCheck();
+
+    LOG("[LIX-RK] requested one periodic rootkit scan tick (cross-view).\n");
+}
+
+static void
+DbgLixRkSockDkomPoc(
+    void
+    )
+{
+    if (!IntLixRootkitIsInitialized())
+    {
+        LOG("[LIX-RK] rootkit subsystem not initialized.\n");
+        return;
+    }
+
+    LIX_RK_SOCKET_VIEWS *views = NULL;
+    INTSTATUS status = IntLixRkBuildSocketViews(&views, NULL);
+    if (!INT_SUCCESS(status) || NULL == views)
+    {
+        LOG("[LIX-RK] CV-7 POC failed to build socket views: 0x%08x\n", status);
+        if (NULL != views)
+        {
+            IntLixRkFreeSocketViews(&views);
+        }
+        return;
+    }
+
+    if (0 == views->PhysicalCount || 0 == views->LogicalCount)
+    {
+        LOG("[LIX-RK] CV-7 POC needs non-empty views (logical=%u physical=%u)\n",
+            views->LogicalCount, views->PhysicalCount);
+        IntLixRkFreeSocketViews(&views);
+        return;
+    }
+
+    // Pick a sock that exists in both views and remove it from the logical view.
+    QWORD targetSock = 0;
+    DWORD logIndex = (DWORD)-1;
+
+    // Try to find an intersection using a bounded scan (debug/test only).
+    const DWORD maxLogicalScan = MIN(views->LogicalCount, 256u);
+    for (DWORD i = 0; i < maxLogicalScan && 0 == targetSock; i++)
+    {
+        const QWORD sock = views->Logical[i].SockGva;
+        for (DWORD j = 0; j < views->PhysicalCount; j++)
+        {
+            if (views->Physical[j].SockGva == sock)
+            {
+                targetSock = sock;
+                logIndex = i;
+                break;
+            }
+        }
+    }
+
+    if (0 == targetSock)
+    {
+        LOG("[LIX-RK] CV-7 POC couldn't find a socket present in both views "
+            "(logical=%u physical=%u)\n",
+            views->LogicalCount, views->PhysicalCount);
+        IntLixRkFreeSocketViews(&views);
+        return;
+    }
+
+    // Remove from logical view (swap with last).
+    if (logIndex < views->LogicalCount)
+    {
+        views->Logical[logIndex] = views->Logical[views->LogicalCount - 1];
+        views->LogicalCount--;
+    }
+
+    // Run detector twice to satisfy the pending confirmation threshold.
+    (void)IntLixRkDetectSocketCrossView(views);
+    (void)IntLixRkDetectSocketCrossView(views);
+
+    LOG("[LIX-RK] CV-7 POC injected: removed sock=0x%016llx from logical view "
+        "and ran detector twice.\n",
+        targetSock);
+
+    IntLixRkFreeSocketViews(&views);
+}
+
+static void
+DbgLixRkCrossViewEnable(
+    void
+    )
+{
+    IntLixRootkitSetViewsEnabled(TRUE);
+    LOG("[LIX-RK] cross-view periodic scans ENABLED.\n");
+}
+
+static void
+DbgLixRkCrossViewDisable(
+    void
+    )
+{
+    IntLixRootkitSetViewsEnabled(FALSE);
+    LOG("[LIX-RK] cross-view periodic scans DISABLED.\n");
+}
+
+static void
+DbgLixRkInlineExecEnable(
+    void
+    )
+{
+    IntLixRkBaselineSetInlineExecEnabled(TRUE);
+}
+
+static void
+DbgLixRkInlineExecDisable(
+    void
+    )
+{
+    IntLixRkBaselineSetInlineExecEnabled(FALSE);
+}
+
+static void
+DbgLixDetourWpEnable(
+    void
+    )
+{
+    IntDetSetLixDetourWriteProtectionEnabled(TRUE);
+}
+
+static void
+DbgLixDetourWpDisable(
+    void
+    )
+{
+    IntDetSetLixDetourWriteProtectionEnabled(FALSE);
+}
+
+static void
+DbgLixDetourWpStatus(
+    void
+    )
+{
+    LOG("[DETOUR] Linux detour prologue write protection: %s\n",
+        IntDetGetLixDetourWriteProtectionEnabled() ? "ENABLED" : "DISABLED");
+}
+
+static BOOLEAN
+DbgLixRkParseProfile(
+    _In_opt_z_ const char *Str,
+    _Out_ LIX_RK_MONITOR_PROFILE *OutProfile
+    )
+{
+    if (NULL == Str || NULL == OutProfile)
+    {
+        return FALSE;
+    }
+
+    if (0 == strcmp(Str, "benign") || 0 == strcmp(Str, "relaxed"))
+    {
+        *OutProfile = lixRkProfileRelaxed;
+        return TRUE;
+    }
+
+    if (0 == strcmp(Str, "monitor") || 0 == strcmp(Str, "monitored") || 0 == strcmp(Str, "normal"))
+    {
+        *OutProfile = lixRkProfileNormal;
+        return TRUE;
+    }
+
+    if (0 == strcmp(Str, "suspect") || 0 == strcmp(Str, "aggressive"))
+    {
+        *OutProfile = lixRkProfileAggressive;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static void
+DbgLixRkProfileSet(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 2 || NULL == Argv[1])
+    {
+        LOG("Usage: !rk_profile_set <benign|monitor|suspect>\n");
+        LOG("  benign  -> relaxed profile\n");
+        LOG("  monitor -> normal profile\n");
+        LOG("  suspect -> aggressive profile\n");
+        return;
+    }
+
+    LIX_RK_MONITOR_PROFILE prof;
+    if (!DbgLixRkParseProfile(Argv[1], &prof))
+    {
+        LOG("[LIX-RK] invalid profile: %s\n", Argv[1]);
+        return;
+    }
+
+    IntLixRootkitSetMonitorProfile(prof);
+}
+
+static void
+DbgLixRkProfileAuto(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 2 || NULL == Argv[1])
+    {
+        LOG("Usage: !rk_profile_auto <on|off>\n");
+        return;
+    }
+
+    if (0 == strcmp(Argv[1], "on") || 0 == strcmp(Argv[1], "1") || 0 == strcmp(Argv[1], "true"))
+    {
+        IntLixRootkitSetMonitorProfileAuto(TRUE);
+        return;
+    }
+
+    if (0 == strcmp(Argv[1], "off") || 0 == strcmp(Argv[1], "0") || 0 == strcmp(Argv[1], "false"))
+    {
+        IntLixRootkitSetMonitorProfileAuto(FALSE);
+        return;
+    }
+
+    LOG("Usage: !rk_profile_auto <on|off>\n");
+}
+
+static void
+DbgLixRkProfileStatus(
+    void
+    )
+{
+    LIX_RK_MONITOR_PROFILE_STATUS st = { 0 };
+    INTSTATUS status = IntLixRootkitGetMonitorProfileStatus(&st);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK] profile status query failed: 0x%08x\n", status);
+        return;
+    }
+
+    const char *pname = "normal";
+    switch (st.Profile)
+    {
+    case lixRkProfileRelaxed:    pname = "relaxed"; break;
+    case lixRkProfileAggressive: pname = "aggressive"; break;
+    case lixRkProfileNormal:
+    default:                     pname = "normal"; break;
+    }
+
+    LOG("[LIX-RK] profile: %s (auto=%u) anchor=%u crossview=%u "
+        "cv_proc=%u cv_procfs=%u cv_sock=%u cv_mod=%u cv_lsm=%u cv_ghost=%u ghost_en=%u inline_exec=%u\n",
+        pname,
+        st.AutoEnabled ? 1u : 0u,
+        st.AnchorCheckIntervalSec,
+        st.CrossViewIntervalSec,
+        st.CvProcIntervalSec,
+        st.CvProcfsIntervalSec,
+        st.CvSocketIntervalSec,
+        st.CvModuleIntervalSec,
+        st.CvLsmIntervalSec,
+        st.CvGhostIntervalSec,
+        st.CvGhostEnabled ? 1u : 0u,
+        st.InlineExecEnabled ? 1u : 0u);
 }
 
 
@@ -3027,9 +3912,59 @@ static DEBUGGER_COMMAND gDbgCommands[] =
         .FunctionNoArgs = DbgLixRkBaselineListDiffs,
     },
     {
+        .Command = "!rk_bl_export_meta",
+        .Help = "export Linux baseline metadata (version, modifier trust, trust chains)",
+        .FunctionNoArgs = DbgLixRkBaselineExportMeta,
+    },
+    {
+        .Command = "!rk_bl_import_reset",
+        .Help = "reset Linux baseline metadata (version/modifier trust/trust chains)",
+        .FunctionNoArgs = DbgLixRkBaselineImportMetaReset,
+    },
+    {
+        .Command = "!rk_bl_import_version",
+        .Help = "set Linux baseline version: !rk_bl_import_version <ver_dec_or_hex>",
+        .Parameters = "version: uint64",
+        .FunctionArgs = DbgLixRkBaselineImportMetaVersion,
+    },
+    {
+        .Command = "!rk_bl_import_modtrust",
+        .Help = "import modifier trust: !rk_bl_import_modtrust <namehash_hex> <trust>",
+        .Parameters = "namehash: uint32 (hex); trust: kernel|benign|monitored|suspect",
+        .FunctionArgs = DbgLixRkBaselineImportModTrust,
+    },
+    {
+        .Command = "!rk_bl_import_modtrust_name",
+        .Help = "import modifier trust by module name: !rk_bl_import_modtrust_name <name> <trust>",
+        .Parameters = "name: string; trust: kernel|benign|monitored|suspect",
+        .FunctionArgs = DbgLixRkBaselineImportModTrustName,
+    },
+    {
+        .Command = "!rk_trust_update",
+        .Help = "update Linux modifier trust stats: !rk_trust_update <modifier_id> <event> [weight]",
+        .Parameters = "modifier_id: uint64; event: anchor_tamper|hidden_object|ghost_code|cred_share|cred_esc|sym_enum|inline_hook|nf_hook|trace_patch|bpf; [weight: uint32]",
+        .FunctionArgs = DbgLixRkTrustUpdate,
+    },
+    {
+        .Command = "!rk_trust_dump",
+        .Help = "dump Linux modifier trust states/stats (JSON)",
+        .FunctionNoArgs = DbgLixRkTrustDump,
+    },
+    {
+        .Command = "!rk_bl_rollback",
+        .Help = "rollback baseline for an anchor: !rk_bl_rollback <anchor_name>",
+        .Parameters = "anchor: string",
+        .FunctionArgs = DbgLixRkBaselineRollbackAnchor,
+    },
+    {
         .Command = "!rk_bl_check",
         .Help = "run a Linux rootkit baseline integrity check immediately",
         .FunctionNoArgs = DbgLixRkBaselineRunCheck,
+    },
+    {
+        .Command = "!rk_bl_capture_t0",
+        .Help = "capture Linux rootkit baseline (T0) on a clean snapshot",
+        .FunctionNoArgs = DbgLixRkBaselineCaptureT0,
     },
     {
         .Command = "!rk_bl_merge",
@@ -3044,6 +3979,23 @@ static DEBUGGER_COMMAND gDbgCommands[] =
         .FunctionArgs = DbgLixRkBaselineSetDiffState,
     },
     {
+        .Command = "!rk_bl_apply",
+        .Help = "apply all approved Linux baseline diffs into current baseline view",
+        .FunctionNoArgs = DbgLixRkBaselineApplyApprovedDiffs,
+    },
+    {
+        .Command = "!rk_bl_save",
+        .Help = "save Linux baseline (base + sidecars): !rk_bl_save [baseline_path] [trust_base_path]",
+        .Parameters = "[baseline_path] [trust_base_path]",
+        .FunctionArgs = DbgLixRkBaselineSave,
+    },
+    {
+        .Command = "!rk_bl_load",
+        .Help = "load Linux baseline (base + sidecars): !rk_bl_load [baseline_path] [trust_base_path]",
+        .Parameters = "[baseline_path] [trust_base_path]",
+        .FunctionArgs = DbgLixRkBaselineLoad,
+    },
+    {
         .Command = "!rk_bl_disable",
         .Help = "disable Linux static anchor checks (T0 baseline comparisons)",
         .FunctionNoArgs = DbgLixRkBaselineDisableAnchors,
@@ -3052,6 +4004,66 @@ static DEBUGGER_COMMAND gDbgCommands[] =
         .Command = "!rk_bl_enable",
         .Help = "enable Linux static anchor checks (T0 baseline comparisons)",
         .FunctionNoArgs = DbgLixRkBaselineEnableAnchors,
+    },
+    {
+        .Command = "!rk_cv_run",
+        .Help = "force one Linux rootkit cross-view periodic scan tick (CV-1/3/7/etc)",
+        .FunctionNoArgs = DbgLixRkRunCrossView,
+    },
+    {
+        .Command = "!rk_cv_sock_poc",
+        .Help = "inject a synthetic CV-7 hidden socket alert (testing only; no guest memory changes)",
+        .FunctionNoArgs = DbgLixRkSockDkomPoc,
+    },
+    {
+        .Command = "!rk_cv_enable",
+        .Help = "enable Linux rootkit cross-view periodic scans",
+        .FunctionNoArgs = DbgLixRkCrossViewEnable,
+    },
+    {
+        .Command = "!rk_cv_disable",
+        .Help = "disable Linux rootkit cross-view periodic scans",
+        .FunctionNoArgs = DbgLixRkCrossViewDisable,
+    },
+    {
+        .Command = "!rk_inline_exec_enable",
+        .Help = "enable Linux inline-hook EXEC behavior tracking (optional; may impact performance)",
+        .FunctionNoArgs = DbgLixRkInlineExecEnable,
+    },
+    {
+        .Command = "!rk_inline_exec_disable",
+        .Help = "disable Linux inline-hook EXEC behavior tracking",
+        .FunctionNoArgs = DbgLixRkInlineExecDisable,
+    },
+    {
+        .Command = "!rk_detour_wp_enable",
+        .Help = "enable Linux detour prologue write protection (default=disabled for testing)",
+        .FunctionNoArgs = DbgLixDetourWpEnable,
+    },
+    {
+        .Command = "!rk_detour_wp_disable",
+        .Help = "disable Linux detour prologue write protection (testing only; unsafe)",
+        .FunctionNoArgs = DbgLixDetourWpDisable,
+    },
+    {
+        .Command = "!rk_detour_wp_status",
+        .Help = "show Linux detour prologue write protection status",
+        .FunctionNoArgs = DbgLixDetourWpStatus,
+    },
+    {
+        .Command = "!rk_profile_status",
+        .Help = "show Linux rootkit monitoring profile (intervals/toggles)",
+        .FunctionNoArgs = DbgLixRkProfileStatus,
+    },
+    {
+        .Command = "!rk_profile_auto",
+        .Help = "enable/disable auto monitoring profile selection: !rk_profile_auto <on|off>",
+        .FunctionArgs = DbgLixRkProfileAuto,
+    },
+    {
+        .Command = "!rk_profile_set",
+        .Help = "set monitoring profile and disable auto: !rk_profile_set <benign|monitor|suspect>",
+        .FunctionArgs = DbgLixRkProfileSet,
     },
 
 

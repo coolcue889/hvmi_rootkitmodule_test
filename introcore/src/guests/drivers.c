@@ -4,6 +4,9 @@
  */
 #include "drivers.h"
 #include "guests.h"
+#include "kernvm.h"
+#include "lixmodule.h"
+#include "lixrootkit.h"
 
 /// @brief  List of all the drivers currently loaded inside the guest.
 ///
@@ -101,11 +104,32 @@ IntDriverLoadHandler(
 
     if (gGuest.OSType == introGuestLinux)
     {
+        CHAR nameBuf[LIX_MODULE_NAME_LEN] = { 0 };
+
+        if (IS_KERNEL_POINTER_LIX(pRegs->R8) && 0 != LIX_FIELD(Module, Name))
+        {
+            (void)IntKernVirtMemRead(pRegs->R8 + LIX_FIELD(Module, Name),
+                                     sizeof(nameBuf) - 1,
+                                     nameBuf,
+                                     NULL);
+            nameBuf[sizeof(nameBuf) - 1] = '\0';
+        }
+
+        LOG("[LIX-DRV] detour module_param_sysfs_setup: module=0x%016llx name='%s' rip=0x%016llx\n",
+            pRegs->R8,
+            nameBuf,
+            pRegs->Rip);
+
         status = IntLixDrvCreateFromAddress(pRegs->R8, 0);
         if (!INT_SUCCESS(status))
         {
-            ERROR("[ERROR] IntLixDrvCreateFromAddress failed for module 0x%016llx: 0x%08x\n", pRegs->Rdi, status);
+            ERROR("[ERROR] IntLixDrvCreateFromAddress failed for module 0x%016llx: 0x%08x\n", pRegs->R8, status);
             IntDbgEnterDebugger();
+        }
+        else
+        {
+            LOG("[LIX-DRV] module added to gKernelDrivers via module_param_sysfs_setup: module=0x%016llx\n",
+                pRegs->R8);
         }
     }
     else
@@ -166,11 +190,32 @@ IntDriverUnloadHandler(
 
     if (gGuest.OSType == introGuestLinux)
     {
+        CHAR nameBuf[LIX_MODULE_NAME_LEN] = { 0 };
+
+        if (IS_KERNEL_POINTER_LIX(pRegs->R8) && 0 != LIX_FIELD(Module, Name))
+        {
+            (void)IntKernVirtMemRead(pRegs->R8 + LIX_FIELD(Module, Name),
+                                     sizeof(nameBuf) - 1,
+                                     nameBuf,
+                                     NULL);
+            nameBuf[sizeof(nameBuf) - 1] = '\0';
+        }
+
+        LOG("[LIX-DRV] detour module_param_sysfs_remove: module=0x%016llx name='%s' rip=0x%016llx\n",
+            pRegs->R8,
+            nameBuf,
+            pRegs->Rip);
+
         status = IntLixDrvRemoveFromAddress(pRegs->R8);
         if (!INT_SUCCESS(status))
         {
             ERROR("[ERROR] IntLixDrvRemoveFromAddress failed for GVA 0x%016llx: 0x%08x\n", pRegs->Rdi, status);
             IntDbgEnterDebugger();
+        }
+        else
+        {
+            LOG("[LIX-DRV] module removed from gKernelDrivers via module_param_sysfs_remove: module=0x%016llx\n",
+                pRegs->R8);
         }
     }
     else
@@ -191,6 +236,101 @@ IntDriverUnloadHandler(
             IntDbgEnterDebugger();
         }
     }
+
+    return INT_STATUS_SUCCESS;
+}
+
+
+INTSTATUS
+IntLixDoInitModuleHandle(
+    _In_ void const *Detour
+    )
+{
+    UNREFERENCED_PARAMETER(Detour);
+
+    if (gGuest.OSType != introGuestLinux)
+    {
+        return INT_STATUS_NOT_NEEDED_HINT;
+    }
+
+    const IG_ARCH_REGS *pRegs = &gVcpu->Regs;
+    const QWORD modGva = pRegs->R8;   // vmcall_1(det_do_init_module, module)
+
+    if (!IS_KERNEL_POINTER_LIX(modGva))
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    CHAR nameBuf[LIX_MODULE_NAME_LEN] = {0};
+    (void)IntKernVirtMemRead(modGva + LIX_FIELD(Module, Name),
+                             sizeof(nameBuf) - 1,
+                             nameBuf,
+                             NULL);
+    nameBuf[sizeof(nameBuf) - 1] = '\0';
+
+    QWORD coreBase = 0;
+    DWORD coreSize = 0;
+
+    if (!LIX_FIELD(Info, HasModuleLayout))
+    {
+        (void)IntKernVirtMemFetchQword(modGva + LIX_FIELD(Module, ModuleCore), &coreBase);
+        (void)IntKernVirtMemFetchDword(modGva + LIX_FIELD(Module, CoreSize), &coreSize);
+    }
+    else
+    {
+        (void)IntKernVirtMemFetchQword(modGva + LIX_FIELD(Module, CoreLayout), &coreBase);
+        (void)IntKernVirtMemFetchDword(modGva + LIX_FIELD(Module, CoreLayout) + 0x08, &coreSize);
+    }
+
+    IntLixRkModulePhysAddOrUpdate(modGva, coreBase, coreSize, nameBuf);
+
+    LOG("[LIX-DRV] detour do_init_module: module=0x%016llx name='%.32s' core_base=0x%016llx core_size=0x%x\n",
+        modGva,
+        nameBuf,
+        coreBase,
+        coreSize);
+
+    return INT_STATUS_SUCCESS;
+}
+
+
+INTSTATUS
+IntLixFreeModuleHandle(
+    _In_ void const *Detour
+    )
+{
+    UNREFERENCED_PARAMETER(Detour);
+
+    if (gGuest.OSType != introGuestLinux)
+    {
+        return INT_STATUS_NOT_NEEDED_HINT;
+    }
+
+    const IG_ARCH_REGS *pRegs = &gVcpu->Regs;
+    const QWORD modGva = pRegs->R8;   // vmcall_1(det_free_module, module)
+
+    if (!IS_KERNEL_POINTER_LIX(modGva))
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    {
+        CHAR nameBuf[LIX_MODULE_NAME_LEN] = {0};
+        if (0 != LIX_FIELD(Module, Name))
+        {
+            (void)IntKernVirtMemRead(modGva + LIX_FIELD(Module, Name),
+                                     sizeof(nameBuf) - 1,
+                                     nameBuf,
+                                     NULL);
+            nameBuf[sizeof(nameBuf) - 1] = '\0';
+        }
+
+        LOG("[LIX-DRV] detour free_module: module=0x%016llx name='%.32s'\n",
+            modGva,
+            nameBuf);
+    }
+
+    IntLixRkModulePhysRemove(modGva);
 
     return INT_STATUS_SUCCESS;
 }

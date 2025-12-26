@@ -5,6 +5,7 @@
 #include "lixidt.h"
 #include "alerts.h"
 #include "hook.h"
+#include "lixrk_baseline.h"   // IntLixRkBaselineCheckAnchorsSource / IsEnabled
 
 
 static INTSTATUS
@@ -122,6 +123,41 @@ IntLixIdtWriteHandler(
     }
 
     IntPolicyCoreForceBetaIfNeeded(INTRO_OPT_PROT_KM_IDT, Action);
+
+    //
+    // 将 IDT 写事件纳入 Rootkit 基线体系:
+    //
+    //  - 现有 IDT 保护路径已经通过异常引擎 + EPT 事件提供了足够灵活的策略控制,
+    //    可以根据策略决定是阻断还是允许写入;
+    //  - 为了在 rootkit 子系统中也能看到“谁对 IDT 做了修改”以及对应的锚点偏移,
+    //    这里在 EPT 回调结束后触发一次带来源信息的锚点检查:
+    //      * Source 标记为 EPT/CODE；
+    //      * OriginatorDriver 复用异常引擎解析出的内核模块身份 (Original/Return)。
+    //
+    // 这样一来:
+    //  - 若我们在 baseline 中为 IDT 关键向量 (例如 idt_int80 / idt_page_fault)
+    //    建立了 T0 锚点, IntLixRkBaselineCheckAnchorsSource 将会立刻检测到偏移,
+    //    并通过 rkEventAnchorTamper 事件 + Tn diff 记录到基线日志中;
+    //  - EPT violation 事件本身仍然按原有路径发送, 两者互补而不互斥。
+    //
+    if (IntLixRkBaselineIsEnabled())
+    {
+        const KERNEL_DRIVER *drvHint = originator.Original.Driver;
+
+        if (NULL == drvHint)
+        {
+            drvHint = originator.Return.Driver;
+        }
+
+        INTRO_CPUCTX cpuCtx;
+        memzero(&cpuCtx, sizeof(cpuCtx));
+        cpuCtx.Valid = TRUE;
+        cpuCtx.Rip   = gVcpu->Regs.Rip;
+        cpuCtx.Cr3   = gVcpu->Regs.Cr3;
+        cpuCtx.Cpu   = gVcpu->Index;
+
+        (void)IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourceCodeEpt, drvHint, &cpuCtx);
+    }
 
     return INT_STATUS_SUCCESS;
 }

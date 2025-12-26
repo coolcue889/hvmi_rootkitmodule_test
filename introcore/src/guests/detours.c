@@ -11,6 +11,7 @@
 #include "detours.h"
 #include "decoder.h"
 #include "guests.h"
+#include "hook.h"
 #include "introcpu.h"
 #include "memcloak.h"
 #include "slack.h"
@@ -42,6 +43,10 @@ static DETOURS_STATE gDetours =
 
     .DetoursList = LIST_HEAD_INIT(gDetours.DetoursList)
 };
+
+// Linux detour function prologues are memcloaked + write-protected by default. For testing PoCs we now default this
+// protection to DISABLED; use the debugger commands to re-enable in production-like runs.
+static BOOLEAN gLixDetourWriteProtectionEnabled = FALSE;
 
 /// @brief  Iterates the linked list in #gDetours.
 ///
@@ -640,6 +645,67 @@ IntDetFindByTag(
 }
 
 
+BOOLEAN
+IntDetIsLixDetourForFunction(
+    _In_ QWORD FunctionAddress,
+    _Out_opt_ QWORD *HandlerAddress
+    )
+///
+/// @brief  Check if a Linux function has been detoured by introcore.
+///
+/// 仅在 Linux guest 上用于实现 detour‑aware 的代码前缀完整性检查。若某个函数入口
+/// GVA 已经被 introcore 的 detour 机制 hook, 则静态锚点检查中看到该函数前缀 hash
+/// 相比 T0 发生变化时, 可以认为这是“自家 detour”而非 rootkit tamper。
+///
+/// @param[in]  FunctionAddress     要检查的函数入口地址。
+/// @param[out] HandlerAddress      可选, 如非 NULL, 返回对应 detour handler 的 GVA。
+///
+/// @retval TRUE    若找到一个 DETOUR 且其 FunctionAddress 等于传入地址。
+/// @retval FALSE   若当前 guest 不是 Linux, 地址为 0, 或未找到匹配 detour。
+///
+{
+    if (0 == FunctionAddress || gGuest.OSType != introGuestLinux)
+    {
+        return FALSE;
+    }
+
+    for_each_detour(det)
+    {
+        if (det->FunctionAddress == FunctionAddress)
+        {
+            if (NULL != HandlerAddress)
+            {
+                *HandlerAddress = det->HandlerAddress;
+            }
+
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+void
+IntDetSetLixDetourWriteProtectionEnabled(
+    _In_ BOOLEAN Enabled
+    )
+{
+    gLixDetourWriteProtectionEnabled = Enabled ? TRUE : FALSE;
+
+    LOG("[DETOUR] Linux detour prologue write protection %s (testing=%s).\n",
+        gLixDetourWriteProtectionEnabled ? "ENABLED" : "DISABLED",
+        gLixDetourWriteProtectionEnabled ? "OFF" : "ON");
+}
+
+BOOLEAN
+IntDetGetLixDetourWriteProtectionEnabled(
+    void
+    )
+{
+    return gLixDetourWriteProtectionEnabled;
+}
+
+
 static INTSTATUS
 IntDetHandleWrite(
     _In_ void *Hook,
@@ -698,6 +764,122 @@ IntDetHandleWrite(
     {
         ERROR("[ERROR] Detour writes are not being handled on this OS!");
         return INT_STATUS_NOT_SUPPORTED;
+    }
+
+    //
+    // Testing mode: allow arbitrary guest writes to detoured function prologues.
+    //
+    // Note: these bytes are memcloaked; the default production behavior is to deny any non-legitimate writes and to
+    // mirror only approved text_poke/ftrace patches into the detour handler relocated code. For testing static
+    // code anchors (inline hook PoCs), we want the write to take effect, so we update both memcloak buffers and
+    // patch guest memory ourselves.
+    //
+    if (!gLixDetourWriteProtectionEnabled)
+    {
+        OPERAND_VALUE writtenValue = { 0 };
+
+        // Allow the guest write to proceed while keeping memcloak buffers in sync. We patch the cloaked region
+        // ourselves (both original + patched buffers, and guest memory), then allow the guest to continue. This is
+        // intended strictly for controlled testing environments (inline-hook PoCs).
+        *Action = introGuestAllowed;
+
+        // Determine the write size from the current decoded instruction context.
+        DWORD writeSize = gVcpu->AccessSize;
+        if (0 == writeSize || writeSize > ND_MAX_REGISTER_SIZE)
+        {
+            WARNING("[DETOUR] Unexpected write size %u on detour prologue write; denying.\n", writeSize);
+            return INT_STATUS_NOT_SUPPORTED;
+        }
+
+        // Recover the parent GVA hook so we can compute the offset within the memcloak region even if the guest
+        // writes via an alias mapping (same GPA, different GVA).
+        HOOK_GPA *pGpaHook = (HOOK_GPA *)Hook;
+        HOOK_GVA *pGvaHook = (HOOK_GVA *)pGpaHook->Header.ParentHook;
+        if (NULL == pGvaHook || pGvaHook->Header.HookType != hookTypeGva)
+        {
+            WARNING("[DETOUR] Missing/invalid parent GVA hook for detour prologue write; denying.\n");
+            return INT_STATUS_INVALID_INTERNAL_STATE;
+        }
+
+        // Compute the offset inside the memcloak region: dataOffset(segment) + offsetWithinSegment.
+        const QWORD segStartGva = pGvaHook->GvaPage + pGvaHook->Offset;
+        if (segStartGva < RegionVirtualAddress)
+        {
+            WARNING("[DETOUR] Invalid segment base for detour prologue write; denying.\n");
+            return INT_STATUS_INVALID_INTERNAL_STATE;
+        }
+
+        const QWORD dataOffsetQ = segStartGva - RegionVirtualAddress;
+        if (dataOffsetQ > 0xffffffffull)
+        {
+            WARNING("[DETOUR] Detour prologue write offset too large; denying.\n");
+            return INT_STATUS_NOT_SUPPORTED;
+        }
+
+        const DWORD writeOffInPage = (DWORD)(PhysicalAddress & PAGE_OFFSET);
+        if (writeOffInPage < pGvaHook->Offset)
+        {
+            WARNING("[DETOUR] Detour prologue write before segment start; denying.\n");
+            return INT_STATUS_INVALID_INTERNAL_STATE;
+        }
+
+        regionOffset = (DWORD)dataOffsetQ + (writeOffInPage - pGvaHook->Offset);
+
+        // Validate against memcloak region size.
+        status = IntMemClkGetOriginalData(CloakHandle, &memcloakData, &memcloakDataSize);
+        if (!INT_SUCCESS(status))
+        {
+            ERROR("[ERROR] IntMemClkGetOriginalData failed: 0x%08x\n", status);
+            return status;
+        }
+
+        if (regionOffset + writeSize > memcloakDataSize)
+        {
+            WARNING("[DETOUR] Detour prologue write out of range (off=%u size=%u total=%u); denying.\n",
+                    regionOffset, writeSize, memcloakDataSize);
+            return INT_STATUS_NOT_SUPPORTED;
+        }
+
+        //
+        // Decode the value that will be written by the current instruction.
+        //
+        // NOTE: For most store/RMW instructions, passing the current destination value can help the decoder compute
+        // the final written value. However, MOVS reads from a different memory location (source), so providing the
+        // destination bytes as MemoryValue would be incorrect. In that case, let the decoder read the source itself.
+        //
+        const BYTE *memValue = (gVcpu->Instruction.Instruction == ND_INS_MOVS) ? NULL : (memcloakData + regionOffset);
+
+        status = IntDecGetWrittenValueFromInstruction(&gVcpu->Instruction,
+                                                     &gVcpu->Regs,
+                                                     (PBYTE)memValue,
+                                                     &writtenValue);
+        if (!INT_SUCCESS(status) || 0 == writtenValue.Size)
+        {
+            WARNING("[DETOUR] Failed to decode detour prologue write value: 0x%08x; denying.\n", status);
+            return INT_STATUS_NOT_SUPPORTED;
+        }
+
+        // Clamp to the actual access size for safety.
+        DWORD finalSize = (writtenValue.Size < writeSize) ? writtenValue.Size : writeSize;
+
+        status = IntMemClkModifyOriginalData(CloakHandle, regionOffset, finalSize, writtenValue.Value.ByteValues);
+        if (!INT_SUCCESS(status))
+        {
+            ERROR("[ERROR] IntMemClkModifyOriginalData failed: 0x%08x\n", status);
+            return status;
+        }
+
+        status = IntMemClkModifyPatchedData(CloakHandle, regionOffset, finalSize, writtenValue.Value.ByteValues);
+        if (!INT_SUCCESS(status))
+        {
+            ERROR("[ERROR] IntMemClkModifyPatchedData failed: 0x%08x\n", status);
+            return status;
+        }
+
+        LOG("[DETOUR] (testing) patched detour prologue @0x%llx (+%u, size=%u).\n",
+            RegionVirtualAddress, regionOffset, finalSize);
+
+        return INT_STATUS_SUCCESS;
     }
 
     for (DWORD index = 0; index < ARRAYSIZE(gLixGuest->ActivePatch); index++)
@@ -1635,13 +1817,24 @@ IntDetCallCallback(
         }
 
         pDet = gDetours.LixDetourTable[gVcpu->Regs.Rbx];
+        if (NULL == pDet)
+        {
+            return INT_STATUS_NOT_FOUND;
+        }
 
         if (!pDet->Disabled)
         {
             pDet->HitCount++;
-            //这里直接用寄存器里的detour id去查detour数组是为了通过快速路径调用
-            //更快可靠性更高（避免依赖运行时结构状态）
-            status = gLixHookHandlersx64[gVcpu->Regs.Rbx].Callback(pDet);
+            // Call the callback associated with the detour object; do NOT index gLixHookHandlersx64 by detour id,
+            // as the descriptor array is not guaranteed to be dense or id-ordered.
+            if (NULL != pDet->Callback)
+            {
+                status = pDet->Callback(pDet);
+            }
+            else
+            {
+                status = INT_STATUS_SUCCESS;
+            }
         }
         else
         {

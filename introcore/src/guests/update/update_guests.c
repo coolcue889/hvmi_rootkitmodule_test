@@ -128,6 +128,14 @@ static const CAMI_STRUCTURE gLinuxStructures[lixStructureEnd] =
      .Offset = OFFSET_OF(LINUX_GUEST, OsSpecificFields.OpaqueFields.Module),
      .MembersCount = lixFieldModuleEnd},
 
+    {.StructureTag = lixStructureModuleKobject,
+     .Offset = OFFSET_OF(LINUX_GUEST, OsSpecificFields.OpaqueFields.ModuleKobject),
+     .MembersCount = lixFieldModuleKobjectEnd},
+
+    {.StructureTag = lixStructureKobject,
+     .Offset = OFFSET_OF(LINUX_GUEST, OsSpecificFields.OpaqueFields.Kobject),
+     .MembersCount = lixFieldKobjectEnd},
+
     {.StructureTag = lixStructureBinprm,
      .Offset = OFFSET_OF(LINUX_GUEST, OsSpecificFields.OpaqueFields.Binprm),
      .MembersCount = lixFieldBinprmEnd},

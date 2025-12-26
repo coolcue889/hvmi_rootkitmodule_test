@@ -43,6 +43,18 @@ lix_fields:
             - CoreLayoutOffset
             - InitLayoutOffset
             - StateOffset
+            - MkobjOffset
+
+    -
+      Name: ModuleKobject
+      Members:
+            - KobjOffset
+
+    -
+      Name: Kobject
+      Members:
+            - NameOffset
+            - ParentOffset
 
     -
       Name: Binprm
@@ -178,6 +190,24 @@ lix_fields:
             - Sizeof
             - UsageOffset
             - RcuOffset
+            - UidOffset
+            - GidOffset
+            - SuidOffset
+            - SgidOffset
+            - EuidOffset
+            - EgidOffset
+            - FsuidOffset
+            - FsgidOffset
+            - SecureBitsOffset
+            - CapInheritableOffset
+            - CapPermittedOffset
+            - CapEffectiveOffset
+            - CapBsetOffset
+            - CapAmbientOffset
+            - SecurityOffset
+            - UserOffset
+            - UserNsOffset
+            - GroupInfoOffset
 
     -
       Name: NsProxy
@@ -202,6 +232,41 @@ lix_fields:
             - RqCfsOffset
             - CfsRqTasksTimelineOffset
             - CfsRqCurrOffset
+            - InitNetNfOffset
+            - NetnsNfHooksIpv4Offset
+            - NetnsNfHooksIpv6Offset
+            - NetnsNfHooksArpOffset
+            - NetnsNfHooksBridgeOffset
+            - NetnsNfHooksDecnetOffset
+            - NfHookEntriesHooksOffset
+            - NfHookEntrySize
+            - NfHookEntryHookOffset
+            - Tcp4SeqOpsOffset
+            - Tcp6SeqOpsOffset
+            - UdpSeqOpsOffset
+            - Udp6SeqOpsOffset
+            - ProcModulesFopsOffset
+            - ProcRootFopsOffset
+            - TcpHashinfoEhashOffset
+            - TcpHashinfoEhashMaskOffset
+            - InetEhashBucketSize
+            - InetEhashBucketChainOffset
+            - HlistNullsHeadFirstOffset
+            - HlistNullsNodeNextOffset
+            - UdpTableHashOffset
+            - UdpTableMaskOffset
+            - UdpHslotHeadOffset
+            - UdpHslotSize
+            - HlistHeadFirstOffset
+            - HlistNodeNextOffset
+            - SockSkcNodeOffset
+            - SecurityHookHeadsSize
+            - ListHeadSize
+            - ListHeadNextOffset
+            - ListHeadPrevOffset
+            - SecurityHookListListOffset
+            - SecurityHookListHookOffset
+            - SecurityHookListLsmOffset
 
 
 win_km_fields:

@@ -3,10 +3,30 @@ import json
 import sys
 import subprocess
 
+MISSING_DWORD = 0xFFFFFFFF
+
+
+def get_struct_field(input_dict, struct_name, field_name, default=MISSING_DWORD):
+    struct = input_dict.get(struct_name)
+    if not isinstance(struct, dict):
+        return default
+
+    if field_name not in struct:
+        return default
+
+    return struct[field_name]
+
+
+def add_if_present(a, b, missing=MISSING_DWORD):
+    if a == missing or b == missing:
+        return missing
+    return a + b
+
+
 bindings = [
-	{
-		"IntroName": "Info",
-		"KernelName": None,
+		{
+			"IntroName": "Info",
+			"KernelName": None,
         "Fields": [
         {
             "IntroName": "ThreadSize",
@@ -57,9 +77,9 @@ bindings = [
         ]
 	},
 	{
-		"IntroName": "Module",
-		"KernelName": "struct module",
-		"Fields": [
+        "IntroName": "Module",
+        "KernelName": "struct module",
+        "Fields": [
 			{
 				"IntroName": "Sizeof",
 				"KernelName": "sizeof",
@@ -132,12 +152,40 @@ bindings = [
 				"IntroName": "InitLayoutOffset",
 				"KernelName": "init_layout",
 			},
-			{
-				"IntroName": "StateOffset",
-				"KernelName": "state",
-			},
-		]
-	},
+            {
+                "IntroName": "StateOffset",
+                "KernelName": "state",
+            },
+            {
+                "IntroName": "MkobjOffset",
+                "KernelName": "mkobj",
+            },
+        ]
+    },
+    {
+        "IntroName": "ModuleKobject",
+        "KernelName": "struct module_kobject",
+        "Fields": [
+            {
+                "IntroName": "KobjOffset",
+                "KernelName": "kobj",
+            },
+        ]
+    },
+    {
+        "IntroName": "Kobject",
+        "KernelName": "struct kobject",
+        "Fields": [
+            {
+                "IntroName": "NameOffset",
+                "KernelName": "name",
+            },
+            {
+                "IntroName": "ParentOffset",
+                "KernelName": "parent",
+            },
+        ]
+    },
 	{
 		"IntroName": "Binprm",
 		"KernelName": "struct linux_binprm",
@@ -552,6 +600,78 @@ bindings = [
 				"IntroName": "RcuOffset",
 				"KernelName": "rcu",
 			},
+			{
+				"IntroName": "UidOffset",
+				"KernelName": "uid",
+			},
+			{
+				"IntroName": "GidOffset",
+				"KernelName": "gid",
+			},
+			{
+				"IntroName": "SuidOffset",
+				"KernelName": "suid",
+			},
+			{
+				"IntroName": "SgidOffset",
+				"KernelName": "sgid",
+			},
+			{
+				"IntroName": "EuidOffset",
+				"KernelName": "euid",
+			},
+			{
+				"IntroName": "EgidOffset",
+				"KernelName": "egid",
+			},
+			{
+				"IntroName": "FsuidOffset",
+				"KernelName": "fsuid",
+			},
+			{
+				"IntroName": "FsgidOffset",
+				"KernelName": "fsgid",
+			},
+			{
+				"IntroName": "SecureBitsOffset",
+				"KernelName": "securebits",
+			},
+			{
+				"IntroName": "CapInheritableOffset",
+				"KernelName": "cap_inheritable",
+			},
+			{
+				"IntroName": "CapPermittedOffset",
+				"KernelName": "cap_permitted",
+			},
+			{
+				"IntroName": "CapEffectiveOffset",
+				"KernelName": "cap_effective",
+			},
+			{
+				"IntroName": "CapBsetOffset",
+				"KernelName": "cap_bset",
+			},
+			{
+				"IntroName": "CapAmbientOffset",
+				"KernelName": "cap_ambient",
+			},
+			{
+				"IntroName": "SecurityOffset",
+				"KernelName": "security",
+			},
+			{
+				"IntroName": "UserOffset",
+				"KernelName": "user",
+			},
+			{
+				"IntroName": "UserNsOffset",
+				"KernelName": "user_ns",
+			},
+			{
+				"IntroName": "GroupInfoOffset",
+				"KernelName": "group_info",
+			},
 		]
 	},
 	{
@@ -631,7 +751,226 @@ bindings = [
                 "IntroName": "CfsRqCurrOffset",
                 "Chain": [("struct cfs_rq", "curr")]
             },
-
+            {
+                # struct net::nf
+                "IntroName": "InitNetNfOffset",
+                "Chain": [("struct net", "nf")]
+            },
+            {
+                # struct netns_nf::hooks_ipv4
+                "IntroName": "NetnsNfHooksIpv4Offset",
+                "Chain": [("struct netns_nf", "hooks_ipv4")]
+            },
+            {
+                # struct netns_nf::hooks_ipv6
+                "IntroName": "NetnsNfHooksIpv6Offset",
+                "Chain": [("struct netns_nf", "hooks_ipv6")]
+            },
+            {
+                # struct netns_nf::hooks_arp
+                "IntroName": "NetnsNfHooksArpOffset",
+                "Chain": [("struct netns_nf", "hooks_arp")]
+            },
+            {
+                # struct netns_nf::hooks_bridge
+                "IntroName": "NetnsNfHooksBridgeOffset",
+                "Chain": [("struct netns_nf", "hooks_bridge")]
+            },
+            {
+                # struct netns_nf::hooks_decnet
+                "IntroName": "NetnsNfHooksDecnetOffset",
+                "Chain": [("struct netns_nf", "hooks_decnet")]
+            },
+            {
+                # struct nf_hook_entries::hooks
+                "IntroName": "NfHookEntriesHooksOffset",
+                "Lambda": (lambda input_dict: input_dict["struct nf_hook_entries"]["hooks"])
+            },
+            {
+                # sizeof(struct nf_hook_entry)
+                "IntroName": "NfHookEntrySize",
+                "Lambda": (lambda input_dict: input_dict["struct nf_hook_entry"]["sizeof"])
+            },
+            {
+                # struct nf_hook_entry::hook
+                "IntroName": "NfHookEntryHookOffset",
+                "Lambda": (lambda input_dict: input_dict["struct nf_hook_entry"]["hook"])
+            },
+            #
+            # 若干静态/全局对象相对于内核文本起始 (_stext) 的偏移:
+            #  - tcp4_seq_ops / tcp6_seq_ops        (/proc/net/tcp, /proc/net/tcp6 的 seq_operations)
+            #  - udp_seq_ops / udp6_seq_ops         (/proc/net/udp, /proc/net/udp6 的 seq_operations)
+            #  - proc_modules_operations            (/proc/modules 的 file_operations)
+            #  - proc_root_operations               (/proc 根目录的 file_operations)
+            #
+            # 这些值为 (uintptr)&obj - (uintptr)&_stext, 由运行时通过 gGuest.KernelVa +
+            # offset 复原 GVA; 若某符号在当前内核版本不存在, 这里会填 0。
+            #
+            {
+                "IntroName": "Tcp4SeqOpsOffset",
+                "Lambda": (lambda input_dict: input_dict.get("__TCP4_SEQ_OPS_OFFSET__", 0))
+            },
+            {
+                "IntroName": "Tcp6SeqOpsOffset",
+                "Lambda": (lambda input_dict: input_dict.get("__TCP6_SEQ_OPS_OFFSET__", 0))
+            },
+            {
+                "IntroName": "UdpSeqOpsOffset",
+                "Lambda": (lambda input_dict: input_dict.get("__UDP_SEQ_OPS_OFFSET__", 0))
+            },
+            {
+                "IntroName": "Udp6SeqOpsOffset",
+                "Lambda": (lambda input_dict: input_dict.get("__UDP6_SEQ_OPS_OFFSET__", 0))
+            },
+            {
+                "IntroName": "ProcModulesFopsOffset",
+                "Lambda": (lambda input_dict: input_dict.get("__PROC_MODULES_FOPS_OFFSET__", 0))
+            },
+            {
+                "IntroName": "ProcRootFopsOffset",
+	        "Lambda": (lambda input_dict: input_dict.get("__PROC_ROOT_FOPS_OFFSET__", 0))
+	    },
+	    #
+	    # CV‑7: Socket DKOM 相关辅助偏移:
+            #  - tcp_hashinfo::hashinfo.ehash / ehash_mask;
+            #  - struct inet_ehash_bucket / hlist_nulls_head / hlist_nulls_node 链表字段;
+            #  - udp_table::hash / mask 以及 struct udp_hslot::head;
+            #  - struct sock::__sk_common.skc_node (或 inet_sock_common.skc_node)。
+            #
+	    {
+	        # offsetof(struct tcp_hashinfo, hashinfo.ehash)
+	        "IntroName": "TcpHashinfoEhashOffset",
+	        "Lambda": (lambda input_dict: (
+	            # Newer kernels may have a wrapper struct tcp_hashinfo containing an inet_hashinfo named "hashinfo".
+	            add_if_present(get_struct_field(input_dict, "struct tcp_hashinfo", "hashinfo"),
+	                           get_struct_field(input_dict, "struct inet_hashinfo", "ehash"))
+	            if "struct tcp_hashinfo" in input_dict
+	            # Ubuntu 5.4 (e.g. 5.4.0-150-generic) uses: struct inet_hashinfo tcp_hashinfo;
+	            else get_struct_field(input_dict, "struct inet_hashinfo", "ehash")
+	        ))
+	    },
+	    {
+	        # offsetof(struct tcp_hashinfo, hashinfo.ehash_mask)
+	        "IntroName": "TcpHashinfoEhashMaskOffset",
+	        "Lambda": (lambda input_dict: (
+	            add_if_present(get_struct_field(input_dict, "struct tcp_hashinfo", "hashinfo"),
+	                           get_struct_field(input_dict, "struct inet_hashinfo", "ehash_mask"))
+	            if "struct tcp_hashinfo" in input_dict
+	            else get_struct_field(input_dict, "struct inet_hashinfo", "ehash_mask")
+	        ))
+	    },
+	    {
+	        # sizeof(struct inet_ehash_bucket)
+	        "IntroName": "InetEhashBucketSize",
+                "Lambda": (lambda input_dict:
+                           input_dict.get("struct inet_ehash_bucket", {}).get("sizeof", 0))
+            },
+	    {
+	        # offsetof(struct inet_ehash_bucket, chain)
+	        "IntroName": "InetEhashBucketChainOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct inet_ehash_bucket", "chain"))
+	    },
+	    {
+	        # offsetof(struct hlist_nulls_head, first)
+	        "IntroName": "HlistNullsHeadFirstOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct hlist_nulls_head", "first"))
+	    },
+	    {
+	        # offsetof(struct hlist_nulls_node, next)
+	        "IntroName": "HlistNullsNodeNextOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct hlist_nulls_node", "next"))
+	    },
+	    {
+	        # offsetof(struct udp_table, hash)
+	        "IntroName": "UdpTableHashOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct udp_table", "hash"))
+	    },
+	    {
+	        # offsetof(struct udp_table, mask)
+	        "IntroName": "UdpTableMaskOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct udp_table", "mask"))
+	    },
+	    {
+	        # offsetof(struct udp_hslot, head)
+	        "IntroName": "UdpHslotHeadOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct udp_hslot", "head"))
+	    },
+	    {
+	        # sizeof(struct udp_hslot)
+	        "IntroName": "UdpHslotSize",
+                "Lambda": (lambda input_dict:
+                           input_dict.get("struct udp_hslot", {}).get("sizeof", 0))
+            },
+	    {
+	        # offsetof(struct hlist_head, first)
+	        "IntroName": "HlistHeadFirstOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct hlist_head", "first"))
+	    },
+	    {
+	        # offsetof(struct hlist_node, next)
+	        "IntroName": "HlistNodeNextOffset",
+	        "Lambda": (lambda input_dict:
+	                   get_struct_field(input_dict, "struct hlist_node", "next"))
+	    },
+	    {
+	        # offsetof(struct sock, __sk_common.skc_node) 或 __sk_common.skc_nulls_node。
+	        "IntroName": "SockSkcNodeOffset",
+	        "Lambda": (lambda input_dict: (
+	            add_if_present(get_struct_field(input_dict, "struct sock", "__sk_common"),
+	                           get_struct_field(input_dict, "struct sock_common", "skc_node"))
+	            if get_struct_field(input_dict, "struct sock_common", "skc_node") != MISSING_DWORD
+	            else add_if_present(get_struct_field(input_dict, "struct sock", "__sk_common"),
+	                                get_struct_field(input_dict, "struct inet_sock_common", "skc_node"))
+	        ))
+	    },
+	    #
+	    # CV‑10: LSM hook 视图相关辅助偏移:
+	    #  - sizeof(struct security_hook_heads)：视作若干 struct list_head 的数组;
+            #  - struct list_head.next/prev/sizeof – 遍历每个 hook 链表;
+            #  - struct security_hook_list.list / hook / lsm – 还原 hook 条目并提取回调地址。
+            #
+            {
+                "IntroName": "SecurityHookHeadsSize",
+                "Lambda": (lambda input_dict:
+                           input_dict.get("struct security_hook_heads", {}).get("sizeof", 0))
+            },
+            {
+                "IntroName": "ListHeadSize",
+                "Lambda": (lambda input_dict:
+                           input_dict.get("struct list_head", {}).get("sizeof", 0))
+            },
+            {
+                "IntroName": "ListHeadNextOffset",
+                "Lambda": (lambda input_dict:
+                           get_struct_field(input_dict, "struct list_head", "next"))
+            },
+            {
+                "IntroName": "ListHeadPrevOffset",
+                "Lambda": (lambda input_dict:
+                           input_dict.get("struct list_head", {}).get("prev", 0))
+            },
+            {
+                "IntroName": "SecurityHookListListOffset",
+                "Lambda": (lambda input_dict:
+                           get_struct_field(input_dict, "struct security_hook_list", "list"))
+            },
+            {
+                "IntroName": "SecurityHookListHookOffset",
+                "Lambda": (lambda input_dict:
+                           input_dict.get("struct security_hook_list", {}).get("hook", 0))
+            },
+            {
+                "IntroName": "SecurityHookListLsmOffset",
+                "Lambda": (lambda input_dict:
+                           input_dict.get("struct security_hook_list", {}).get("lsm", 0))
+            },
         ]
 	},
 ]

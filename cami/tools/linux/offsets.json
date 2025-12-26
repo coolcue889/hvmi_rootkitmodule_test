@@ -79790,9 +79790,14 @@
     "__THREAD_SIZE__": 16384,
     "_FUNCTIONS_": [
         "commit_creds",
+        "kallsyms_lookup_name",
+        "nf_register_net_hook",
+        "nf_unregister_net_hook",
         "arch_jump_label_transform",
         "module_param_sysfs_setup",
         "module_param_sysfs_remove",
+        "do_init_module",
+        "free_module",
         "wake_up_new_task",
         "flush_old_exec",
         "do_exit",
@@ -79808,9 +79813,28 @@
         "text_poke",
         "__text_poke",
         "ftrace_write",
+        "register_ftrace_function",
+        "unregister_ftrace_function",
+        "register_kprobe",
+        "unregister_kprobe",
+        "register_kretprobe",
+        "unregister_kretprobe",
         "panic",
         "crash_kexec",
         "__access_remote_vm",
-        "mprotect_fixup"
+        "mprotect_fixup",
+        "__x64_sys_bpf",
+        "__x64_sys_getdents64"
+    ],
+    "__TCP4_SEQ_OPS_OFFSET__": 18203904,
+    "__TCP6_SEQ_OPS_OFFSET__": 18234368,
+    "__UDP_SEQ_OPS_OFFSET__": 18204832,
+    "__UDP6_SEQ_OPS_OFFSET__": 18233664,
+    "__PROC_MODULES_FOPS_OFFSET__": 17144064,
+    "__PROC_ROOT_FOPS_OFFSET__": 17242944,
+    "__NF_HOOK_GLOBAL_CANDIDATES__": [
+        "nf_hooks",
+        "nf_hooks_ipv4",
+        "nf_hooks_ipv6"
     ]
 }

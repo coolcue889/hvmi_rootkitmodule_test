@@ -1440,6 +1440,12 @@ IntGuestUpdateCoreOptions(
 
     NewOptions &= ~gGuest.CoreOptions.ForceOff;
 
+    // 强制关闭 in-guest PT filter，避免用户态页表过滤路径带来的不稳定。
+    if (introGuestLinux == gGuest.OSType || gGuest.OSType == introGuestUnknown)
+    {
+        NewOptions &= ~INTRO_OPT_IN_GUEST_PT_FILTER;
+    }
+
     if (NewOptions == gGuest.CoreOptions.Current)
     {
         return;

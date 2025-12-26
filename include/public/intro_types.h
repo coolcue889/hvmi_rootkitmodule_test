@@ -2296,6 +2296,12 @@ typedef struct _EVENT_ROOTKIT_VIOLATION
         QWORD               OldValue;   ///< 含义由 EventType+RuleId 决定，例如旧 UID/GID 等
         QWORD               NewValue;
     } ChangeSummary;
+
+    // 基线/修改者相关的上下文信息（如果可用）。
+    QWORD                   BaselineVersion;    ///< 当前基线版本号
+    QWORD                   ModifierId;         ///< 触发方的修改者 Id（如有）
+    DWORD                   ModifierTrust;      ///< 触发方的信任状态（内核/Benign/Monitored/Suspect 等）
+    CHAR                    ModifierName[32];   ///< 触发方名称（如有）
 } EVENT_ROOTKIT_VIOLATION, *PEVENT_ROOTKIT_VIOLATION;
 
 
@@ -2308,27 +2314,145 @@ typedef struct _EVENT_ROOTKIT_VIOLATION
 
 typedef struct _INTRO_LIX_RK_T0_BASELINE
 {
-    QWORD   Version;                    ///< 结构版本, 当前为 5
+    QWORD   Version;                    ///< 结构版本, 当前为 10
 
     BOOLEAN KernelBaseValid;
     QWORD   KernelBase;
 
     BOOLEAN SyscallTableBaseValid;
     QWORD   SyscallTableBase;
+    BOOLEAN SyscallTableBaseOffValid;
+    QWORD   SyscallTableBaseOff;
 
     BOOLEAN SyscallTableHashValid;
     DWORD   SyscallTableHash;
 
     BOOLEAN MsrLstarValid;
     QWORD   MsrLstar;
+    BOOLEAN MsrLstarOffValid;
+    QWORD   MsrLstarOff;
 
     // modules 链表头: "modules" list_head 的 next 指针。
     BOOLEAN ModulesHeadValid;
     QWORD   ModulesHead;
+    BOOLEAN ModulesHeadOffValid;
+    QWORD   ModulesHeadOff;
 
     // 进程链表头: init_task.tasks.next 指针。
     BOOLEAN TasklistHeadValid;
     QWORD   TasklistHead;
+    BOOLEAN TasklistHeadOffValid;
+    QWORD   TasklistHeadOff;
+
+    // GDT 关键描述符: 内核代码段 (__KERNEL_CS, 通常 selector=0x10) 的原始描述符 QWORD。
+    BOOLEAN GdtKernelCsDescValid;
+    QWORD   GdtKernelCsDesc;
+
+    // IDT 关键向量 handler 锚点。
+    BOOLEAN IdtInt80HandlerValid;
+    QWORD   IdtInt80Handler;
+    BOOLEAN IdtInt80HandlerOffValid;
+    QWORD   IdtInt80HandlerOff;
+
+    BOOLEAN IdtPageFaultHandlerValid;
+    QWORD   IdtPageFaultHandler;
+    BOOLEAN IdtPageFaultHandlerOffValid;
+    QWORD   IdtPageFaultHandlerOff;
+
+    // LSM security_hook_heads 结构指纹 (前若干字节哈希)。
+    BOOLEAN LsmHookHeadsHashValid;
+    DWORD   LsmHookHeadsHash;
+
+    // Netfilter nf_hooks_needed 静态开关矩阵:
+    //  - Addr/Off: 纯静态定位信息。
+    //  - Hash:     软静态指纹，合法 hook 注册/注销也会改变。
+    BOOLEAN NfHooksNeededAddrValid;
+    QWORD   NfHooksNeededAddr;
+    BOOLEAN NfHooksNeededOffValid;
+    QWORD   NfHooksNeededOff;
+    BOOLEAN NfHooksNeededHashValid;
+    DWORD   NfHooksNeededHash;
+
+    // init_cred 全局 cred 模板结构指纹。
+    BOOLEAN InitCredHashValid;
+    DWORD   InitCredHash;
+
+    // /proc/modules 与 /proc 根目录的 file_operations 指纹。
+    BOOLEAN ProcModulesFopsHashValid;
+    DWORD   ProcModulesFopsHash;
+
+    BOOLEAN ProcRootFopsHashValid;
+    DWORD   ProcRootFopsHash;
+
+    // /proc/net/{tcp,tcp6,udp,udp6} 上的 seq_operations 指纹。
+    BOOLEAN ProcNetTcp4SeqOpsHashValid;
+    DWORD   ProcNetTcp4SeqOpsHash;
+
+    BOOLEAN ProcNetTcp6SeqOpsHashValid;
+    DWORD   ProcNetTcp6SeqOpsHash;
+
+    BOOLEAN ProcNetUdpSeqOpsHashValid;
+    DWORD   ProcNetUdpSeqOpsHash;
+
+    BOOLEAN ProcNetUdp6SeqOpsHashValid;
+    DWORD   ProcNetUdp6SeqOpsHash;
+
+    //
+    // Netfilter 细粒度链表锚点哈希。
+    //
+    BOOLEAN NfIpv4PreroutingChainValid;
+    DWORD   NfIpv4PreroutingChainHash;
+
+    BOOLEAN NfIpv4LocalInChainValid;
+    DWORD   NfIpv4LocalInChainHash;
+
+    BOOLEAN NfIpv4ForwardChainValid;
+    DWORD   NfIpv4ForwardChainHash;
+
+    BOOLEAN NfIpv4LocalOutChainValid;
+    DWORD   NfIpv4LocalOutChainHash;
+
+    BOOLEAN NfIpv4PostroutingChainValid;
+    DWORD   NfIpv4PostroutingChainHash;
+
+    BOOLEAN NfIpv6PreroutingChainValid;
+    DWORD   NfIpv6PreroutingChainHash;
+
+    BOOLEAN NfIpv6LocalInChainValid;
+    DWORD   NfIpv6LocalInChainHash;
+
+    BOOLEAN NfIpv6ForwardChainValid;
+    DWORD   NfIpv6ForwardChainHash;
+
+    BOOLEAN NfIpv6LocalOutChainValid;
+    DWORD   NfIpv6LocalOutChainHash;
+
+    BOOLEAN NfIpv6PostroutingChainValid;
+    DWORD   NfIpv6PostroutingChainHash;
+
+    BOOLEAN NfArpInChainValid;
+    DWORD   NfArpInChainHash;
+
+    BOOLEAN NfArpOutChainValid;
+    DWORD   NfArpOutChainHash;
+
+    BOOLEAN NfArpForwardChainValid;
+    DWORD   NfArpForwardChainHash;
+
+    BOOLEAN NfBridgePreroutingChainValid;
+    DWORD   NfBridgePreroutingChainHash;
+
+    BOOLEAN NfBridgeLocalInChainValid;
+    DWORD   NfBridgeLocalInChainHash;
+
+    BOOLEAN NfBridgeForwardChainValid;
+    DWORD   NfBridgeForwardChainHash;
+
+    BOOLEAN NfBridgeLocalOutChainValid;
+    DWORD   NfBridgeLocalOutChainHash;
+
+    BOOLEAN NfBridgePostroutingChainValid;
+    DWORD   NfBridgePostroutingChainHash;
 
     // 关键函数前缀哈希 (前若干字节)。
     BOOLEAN FuncCommitCredsValid;

@@ -15,6 +15,7 @@
 #include "kernvm.h"
 #include "lixksym.h"
 #include "lixcmdline.h"
+#include "lixrootkit.h"
 
 #define LIX_MM_PROT_MASK                BIT(63) ///< The bit used to mark a memory space as protected.
 
@@ -83,6 +84,14 @@ static LIST_HEAD gLixProtectedTasks = LIST_HEAD_INIT(gLixProtectedTasks);
 ///
 static LIST_HEAD gLixTasksToProtect = LIST_HEAD_INIT(gLixTasksToProtect);
 
+//
+// Debug helper used while diagnosing CV‑1 / exec 初始化问题 – implementation is at
+// the bottom of this file.
+//
+static void
+IntLixTaskDebugDumpSummary(
+    void
+    );
 
 ///
 /// @brief #list_for_next wrapper used to iterate tasks from a given node.
@@ -237,7 +246,12 @@ IntLixTaskPathGetByDentry(
         status = IntReadString(PathGva, 2, FALSE, &path, &len);
         if (!INT_SUCCESS(status))
         {
-            ERROR("[ERROR] IntReadString failed for %llx: %08x\n", PathGva, status);
+            //
+            // 某些路径字符串位于短寿命/暂不可读的用户缓冲区中, 读取失败仅意味着我们
+            // 无法为该 dentry 缓存完整路径, 不影响 guest 正常执行和 rootkit 检测。
+            // 将其降级为 TRACE, 避免在正常桌面操作下产生大量错误日志。
+            //
+            TRACE("[LIX-PATH] IntReadString failed for %llx: %08x\n", PathGva, status);
             return NULL;
         }
     }
@@ -295,10 +309,16 @@ IntLixTaskPathGetByFile(
 {
     QWORD dentry;
 
+    if (0 == FileGva)
+    {
+        // No associated struct file – nothing to do.
+        return NULL;
+    }
+
     INTSTATUS status = IntLixFileGetDentry(FileGva, &dentry);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntLixFileGetDentry failed for file %llx: %08x\n", FileGva, status);
+        TRACE("[LIX-TASK] IntLixFileGetDentry failed for file %llx: %08x\n", FileGva, status);
         return NULL;
     }
 
@@ -731,8 +751,16 @@ IntLixTaskFetchMm(
         status = _IntLixTaskRead(LIX_FIELD(TaskStruct, Mm), sizeof(mmGva), &mmGva);
         if (!INT_SUCCESS(status))
         {
-            ERROR("[ERROR] Fetching mm failed in task 0x%016llx: 0x%08x\n", Task->Gva, status);
-            return status;
+            //
+            // 在某些过渡阶段（早期 exec/fork、内核线程等）上，task_struct::mm 还未初始化
+            // 或已经被清空。这种情况下我们无法为该任务建立用户态 CR3，但这并不会影响
+            // guest 正常执行，只是意味着无法对其启用 exploit 保护。
+            //
+            WARNING("[LIX-MM] Fetching mm failed in task 0x%016llx: 0x%08x\n", Task->Gva, status);
+            Task->MmGva = 0;
+            Task->Cr3 = 0;
+
+            return INT_STATUS_NOT_NEEDED_HINT;
         }
     }
     else
@@ -740,9 +768,32 @@ IntLixTaskFetchMm(
         mmGva = MmStruct;
     }
 
+    if (0 == mmGva)
+    {
+        //
+        // 合法场景：内核线程或尚未完全建立的 exec/fork。对这些任务我们本身就不会做
+        // 用户态代码保护，因此直接返回“不需要”的提示即可, 不再输出日志。
+        //
+        Task->MmGva = 0;
+        Task->Cr3 = 0;
+
+        return INT_STATUS_NOT_NEEDED_HINT;
+    }
+
     if (!IS_KERNEL_POINTER_LIX(mmGva))
     {
-        return INT_STATUS_INVALID_OBJECT_TYPE;
+        //
+        // 一些任务在过渡状态下可能暂时拥有非 canonical 的 mm 指针（例如调度 helper、
+        // 尚未完全初始化/释放的任务）。这类情况只影响 exploit 保护覆盖率, 对 rootkit
+        // 检测链路没有影响, 因此仅作静默降级, 不再在常规日志中输出 warning。
+        //
+        TRACE("[LIX-MM] Task 0x%016llx has non-kernel mm pointer 0x%016llx\n",
+              Task->Gva, mmGva);
+
+        Task->MmGva = 0;
+        Task->Cr3 = 0;
+
+        return INT_STATUS_NOT_NEEDED_HINT;
     }
 
     Task->MmGva = mmGva;
@@ -757,17 +808,17 @@ IntLixTaskFetchMm(
     status = IntKernVirtMemFetchQword(mmGva + LIX_FIELD(MmStruct, Pgd), &pgd);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntKernVirtMemFetchQword failed for GVA 0x%016llx: 0x%08x\n",
-              mmGva + LIX_FIELD(MmStruct, Pgd), status);
+        WARNING("[LIX-MM] IntKernVirtMemFetchQword(Pgd) failed for GVA 0x%016llx: 0x%08x\n",
+                mmGva + LIX_FIELD(MmStruct, Pgd), status);
         goto _cleanup_and_exit;
     }
 
     if (!IS_KERNEL_POINTER_LIX(pgd))
     {
-        ERROR("[ERROR] The PGD 0x%016llx @ 0x%016llx (offset %x) is not a valid one!\n",
-              pgd, mmGva + LIX_FIELD(MmStruct, Pgd), LIX_FIELD(MmStruct, Pgd));
+        WARNING("[LIX-MM] The PGD 0x%016llx @ 0x%016llx (offset %x) is not a valid kernel pgd\n",
+                pgd, mmGva + LIX_FIELD(MmStruct, Pgd), LIX_FIELD(MmStruct, Pgd));
 
-        status = INT_STATUS_INVALID_OBJECT_TYPE;
+        status = INT_STATUS_NOT_NEEDED_HINT;
 
         goto _cleanup_and_exit;
     }
@@ -775,7 +826,8 @@ IntLixTaskFetchMm(
     status = IntTranslateVirtualAddress(pgd, gGuest.Mm.SystemCr3, &Task->Cr3);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] Failed translating PGD 0x%016llx: 0x%08x\n", pgd, status);
+        WARNING("[LIX-MM] Failed translating PGD 0x%016llx for task 0x%016llx: 0x%08x\n",
+                pgd, Task->Gva, status);
         Task->Cr3 = 0;
     }
 
@@ -1296,9 +1348,23 @@ IntLixTaskActivateExploitProtection(
 
     if (0 == Task->Cr3)
     {
-        ERROR("[ERROR] Requesting to protect process '%s' (%d, %llx, %llx)but it has no CR3 (mm 0x%016llx)!\n",
-              Task->ProcName, Task->Pid, Task->Gva, Task->Cr3, Task->MmGva);
-        return INT_STATUS_INVALID_INTERNAL_STATE;
+        //
+        // 合法场景：内核线程、短寿命 helper、或我们尚未成功为该任务建模 mm/CR3。
+        // 对这类任务不启用 exploit 保护即可，不需要把它当成致命内部错误。
+        //
+        const CHAR *name = Task->ProcName[0] ? Task->ProcName : Task->Comm;
+
+        //
+        // 对于 systemd 这类基础用户态服务, 其早期/特殊阶段缺少独立 mm/CR3 属于正常现象,
+        // 在当前原型中也不会通过 DPI 引擎对其做 exploit 保护, 因此默认静默跳过,
+        // 避免在日志中产生噪声。
+        //
+        if (!(Task->Pid == 1 || 0 == strncmp(name, "systemd", 7)))
+        {
+            WARNING("[LIX-PROT] Skip exploit protection for process '%s' (%d, %llx): no valid CR3 (mm=0x%016llx)\n",
+                    name, Task->Pid, Task->Gva, Task->MmGva);
+        }
+        return INT_STATUS_NOT_NEEDED_HINT;
     }
 
     if (Task->StaticDetected)
@@ -1724,11 +1790,22 @@ IntLixTaskGetPath(
 /// @param[out] Task     The Linux process.
 ///
 {
-    INTSTATUS status = IntLixFileGetDentry(FileGva, &Task->ExeFileDentry);
-    if (!INT_SUCCESS(status))
+    INTSTATUS status;
+
+    if (0 == FileGva)
     {
-        ERROR("[ERROR] IntLixFileGetDentry failed for %llx: %08x\n", FileGva, status);
-        return;
+        // No executable file structure – fall back to whatever path information
+        // we can recover from d_path/Filename later on.
+        Task->ExeFileDentry = 0;
+    }
+    else
+    {
+        status = IntLixFileGetDentry(FileGva, &Task->ExeFileDentry);
+        if (!INT_SUCCESS(status))
+        {
+            TRACE("[LIX-TASK] IntLixFileGetDentry failed for %llx: %08x\n", FileGva, status);
+            Task->ExeFileDentry = 0;
+        }
     }
 
     if (!IS_ERR(DPathGva) && DPathGva)
@@ -1736,7 +1813,7 @@ IntLixTaskGetPath(
         Task->Path = IntLixTaskPathGetByPath(DPathGva, Task->ExeFileDentry);
     }
 
-    if (NULL == Task->Path)
+    if (NULL == Task->Path && 0 != Task->ExeFileDentry)
     {
         Task->Path = IntLixTaskPathGetByDentry(FileGva, 0, Task->ExeFileDentry);
     }
@@ -1813,20 +1890,31 @@ IntLixTaskCreateFromBinprm(
         status = _IntLixTaskRead(LIX_FIELD(TaskStruct, InExecve), sizeof(in), &in);
         if (!INT_SUCCESS(status))
         {
-            ERROR("[ERROR] _IntLixTaskRead failed for %llx: %08x\n",
-                  UpdatedTask->Gva + LIX_FIELD(TaskStruct, InExecve), status);
+            WARNING("[LIX-EXEC] _IntLixTaskRead(InExecve) failed for %llx: %08x\n",
+                    UpdatedTask->Gva + LIX_FIELD(TaskStruct, InExecve), status);
         }
         else if (0 == (in & BIT(LIX_FIELD(TaskStruct, InExecveBit))))
         {
-            ERROR("[ERROR][CRITICAL] in_execve is not in fact set: 0x%02x\n", in);
+            //
+            // This sanity check is useful while bringing up support for new
+            // kernels, but in production it fires occasionally without any
+            // functional impact. Downgrade to a warning to avoid scaring the
+            // operator with a flood of [CRITICAL] messages.
+            //
+            TRACE("[LIX-EXEC] in_execve flag not set as expected: 0x%02x\n", in);
         }
     }
 
     status = IntLixTaskFetchMm(*(QWORD *)(pBinprm + LIX_FIELD(Binprm, Mm)), UpdatedTask, NULL);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntLixTaskFetchMm failed for %s: 0x%08x. The process cannot be protected!\n",
-              UpdatedTask->ProcName, status);
+        //
+        // Failing to fetch the mm only means that this process cannot be
+        // fully protected by the legacy exploit/DPI engine. For the rootkit
+        // prototype this is non-fatal, so emit a warning instead of an error.
+        //
+        WARNING("[LIX-EXEC] IntLixTaskFetchMm failed for %s: 0x%08x. The process will not be protected.\n",
+                UpdatedTask->ProcName ? UpdatedTask->ProcName : "(null)", status);
     }
 
     IntLixTaskGetPath(*(QWORD *)(pBinprm + LIX_FIELD(Binprm, File)), PathGva, UpdatedTask);
@@ -1908,12 +1996,26 @@ IntLixTaskCreateFromBinprm(
 
     InitializeListHead(&UpdatedTask->ExploitProtProcLink);
 
-    if (!LIX_FIELD(Info, CredAltered))
+    //
+    // 内建的 cred 完整性保护依赖 INTRO_OPT_PROT_KM_CREDS。对于当前 rootkit 原型，
+    // 我们主要使用 lixrootkit.c 里 CAMI 驱动的 cred 解析，因此这里的缓存失败可以
+    // 完全静默处理，避免频繁的 [LIX-CRED] 日志。
+    //
+    if (!LIX_FIELD(Info, CredAltered) &&
+        (gGuest.CoreOptions.Current & INTRO_OPT_PROT_KM_CREDS))
     {
         status = IntLixCredAdd(*(QWORD *)(pBinprm + LIX_FIELD(Binprm, Cred)), &UpdatedTask->Creds);
-        if (!INT_SUCCESS(status))
+        if (status == INT_STATUS_NOT_NEEDED_HINT)
         {
-            ERROR("[ERROR] IntLixCredAdd failed for %s (%d 0x%llx). Status: 0x%08x\n",
+            UpdatedTask->Creds = NULL;
+        }
+        else if (!INT_SUCCESS(status))
+        {
+            //
+            // Failure to build a cached creds object is not fatal – the
+            // process still runs, we only lose some correlation metadata.
+            //
+            WARNING("[LIX-CRED] IntLixCredAdd failed for %s (%d 0x%llx). Status: 0x%08x\n",
                     UpdatedTask->Comm, UpdatedTask->Pid, UpdatedTask->Gva, status);
             UpdatedTask->Creds = NULL;
         }
@@ -2273,8 +2375,12 @@ IntLixTaskCreate(
     status = IntLixTaskFetchMm(0, pTask, pTask->IsThread ? pActualParent : NULL);
     if (!INT_SUCCESS(status))
     {
-        ERROR("[ERROR] IntLixTaskFetchMm failed: 0x%08x. This task (%s) cannot be protected!\n",
-              status, pTask->Comm);
+        //
+        // Same rationale as in the exec path: failing to fetch the mm only
+        // affects protection coverage, not guest correctness.
+        //
+        WARNING("[LIX-FORK] IntLixTaskFetchMm failed: 0x%08x. Task (%s) will not be protected.\n",
+                status, pTask->Comm);
     }
 
     if (pTask->IsThread || !pTask->StaticDetected || !IS_KERNEL_POINTER_LIX(pTask->MmGva))
@@ -2300,8 +2406,8 @@ IntLixTaskCreate(
         status = IntLixFileGetDentry(file, &pTask->ExeFileDentry);
         if (!INT_SUCCESS(status))
         {
-            ERROR("[ERROR] IntLixFileGetDentry failed for %llx: %08x\n", file, status);
-            goto _initialize_and_prot;
+            TRACE("[LIX-TASK] IntLixFileGetDentry failed for %llx: %08x\n", file, status);
+            pTask->ExeFileDentry = 0;
         }
 
         pTask->Path = IntLixTaskPathGetByDentry(file, 0, pTask->ExeFileDentry);
@@ -2335,20 +2441,27 @@ _initialize_and_prot:
 
         // On static detected processes, use the real_cred pointer. We may catch the creds inside a
         // override_creds - revert_creds flow, and the creds won't be reliable.
-        status = _IntLixTaskRead(LIX_FIELD(TaskStruct, Cred), sizeof(creds), &creds);
-        if (INT_SUCCESS(status))
+        if (gGuest.CoreOptions.Current & INTRO_OPT_PROT_KM_CREDS)
         {
-            status = IntLixCredAdd(creds, &pTask->Creds);
-            if (!INT_SUCCESS(status))
+            status = _IntLixTaskRead(LIX_FIELD(TaskStruct, Cred), sizeof(creds), &creds);
+            if (INT_SUCCESS(status))
             {
-                ERROR("[ERROR] IntLixCredAdd failed for task %s (%d 0x%llx) with status: 0x%08x!. Creds gva: 0x%llx\n",
-                      pTask->Comm, pTask->Pid, pTask->Gva, status, creds);
+                status = IntLixCredAdd(creds, &pTask->Creds);
+                if (status == INT_STATUS_NOT_NEEDED_HINT)
+                {
+                    pTask->Creds = NULL;
+                }
+                else if (!INT_SUCCESS(status))
+                {
+                    WARNING("[LIX-CRED] IntLixCredAdd failed for task %s (%d 0x%llx) with status: 0x%08x (creds gva: 0x%llx)\n",
+                            pTask->Comm, pTask->Pid, pTask->Gva, status, creds);
+                }
             }
-        }
-        else
-        {
-            ERROR("[ERROR] _IntLixTaskRead failed for task %s (%d 0x%llx): 0x%08x\n",
-                  pTask->Comm, pTask->Pid, pTask->Gva, status);
+            else
+            {
+                WARNING("[LIX-TASK] _IntLixTaskRead(Cred) failed for task %s (%d 0x%llx): 0x%08x\n",
+                        pTask->Comm, pTask->Pid, pTask->Gva, status);
+            }
         }
 
         pTask->UserStack.Valid = TRUE;
@@ -2971,8 +3084,105 @@ IntLixTaskHandleExec(
     pOldTask = IntLixTaskFindByGva(gVcpu->Regs.R8);
     if (NULL == pOldTask)
     {
-        ERROR("[ERROR] No task on for exec!\n");
-        return INT_STATUS_INVALID_INTERNAL_STATE;
+        static DWORD gExecNoTaskLogCount = 0;
+
+        //
+        // 尝试在第一次看到该 task_struct 时按需创建一个最小的 LIX_TASK_OBJECT,
+        // 以避免对短寿命/未静态枚举到的任务完全缺失内部模型。
+        //
+        if (IS_KERNEL_POINTER_LIX(gVcpu->Regs.R8))
+        {
+            INTSTATUS addStatus = IntLixTaskAdd(gVcpu->Regs.R8, 0);
+            if (INT_SUCCESS(addStatus))
+            {
+                pOldTask = IntLixTaskFindByGva(gVcpu->Regs.R8);
+            }
+        }
+
+        if (NULL == pOldTask)
+        {
+            //
+            // 在某些合法场景下（例如我们尚未静态发现该进程，或它是短寿命的 helper），
+            // 当前执行 exec 的任务可能还没有出现在 gLixTasks 中。这并不影响 guest 正常
+            // 行为，只是意味着我们无法为这次 exec 构建完整的内部模型。
+            //
+            // 将这个情况降级为一次性告警，而不是致命内部错误；否则 detour 框架会把每次
+            // exec 都当成 VMCALL 失败，导致大量噪声日志。
+            //
+            if (gExecNoTaskLogCount == 0)
+            {
+                WARNING("[LIX-EXEC] No internal task object for exec; task_struct_gva=0x%016llx\n",
+                        gVcpu->Regs.R8);
+            }
+
+            //
+            // 额外调试信息: 尝试使用同一个 CurrentTaskOffset 直接从 GS 槽重新读取 current，
+            // 以区分以下几种情况:
+            //   1) GS 槽中的 current 本身就是 0 或者非法指针;
+            //   2) GS 槽正常，但我们收到的 detour 参数被破坏/传错;
+            //   3) 偏移在 HV / agent 之间不一致。
+            //
+            if (gExecNoTaskLogCount < 8)
+            {
+                INTSTATUS dbgStatus;
+                QWORD gsBase = 0;
+                QWORD curFromGs = 0;
+                DWORD curPid = 0;
+
+                dbgStatus = IntGsRead(IG_CURRENT_VCPU, &gsBase);
+                if (!INT_SUCCESS(dbgStatus))
+                {
+                    TRACE("[EXEC-DEBUG] IntGsRead failed on CPU %u: 0x%08x\n",
+                          gVcpu->Index, dbgStatus);
+                }
+                else
+                {
+                    dbgStatus = IntKernVirtMemFetchQword(
+                        gsBase + gLixGuest->OsSpecificFields.CurrentTaskOffset,
+                        &curFromGs);
+                    if (!INT_SUCCESS(dbgStatus))
+                    {
+                        TRACE("[EXEC-DEBUG] IntKernVirtMemFetchQword(gs+CurrentTaskOffset) "
+                              "failed for 0x%016llx: 0x%08x\n",
+                              gsBase + gLixGuest->OsSpecificFields.CurrentTaskOffset,
+                              dbgStatus);
+                    }
+                    else
+                    {
+                        if (IS_KERNEL_POINTER_LIX(curFromGs))
+                        {
+                            INTSTATUS st2 = IntKernVirtMemFetchDword(
+                                curFromGs + LIX_FIELD(TaskStruct, Pid), &curPid);
+                            if (!INT_SUCCESS(st2))
+                            {
+                                TRACE("[EXEC-DEBUG] Failed reading pid from current 0x%016llx: 0x%08x\n",
+                                      curFromGs, st2);
+                            }
+                        }
+
+                        TRACE("[EXEC-DEBUG] CPU %u GS base=0x%016llx, "
+                              "current_from_gs=0x%016llx (pid=%u), "
+                              "detour_arg=0x%016llx\n",
+                              gVcpu->Index,
+                              gsBase,
+                              curFromGs,
+                              curPid,
+                              gVcpu->Regs.R8);
+                    }
+                }
+
+                IntLixTaskDebugDumpSummary();
+
+                gExecNoTaskLogCount++;
+            }
+
+            //
+            // Best-effort semantics: since we don't have an internal task object,
+            // there is nothing useful we can do for this exec. Report success to
+            // the detour framework so that the vmcall is not treated as a failure.
+            //
+            return INT_STATUS_SUCCESS;
+        }
     }
 
     lastAgent = FALSE;
@@ -3013,7 +3223,7 @@ IntLixTaskHandleExec(
     }
     else
     {
-        ERROR("[ERROR] We couldn't get path for process, the comm will be the old one!\n");
+        TRACE("[LIX-EXEC] Could not resolve executable path for process, keeping old comm field.\n");
     }
 
     // Only update here! We check this flag when we update from the binprm.
@@ -3033,27 +3243,36 @@ IntLixTaskHandleExec(
 
     IntLixCredsVerify(pOldTask);
 
-    if (gGuest.CoreOptions.Current & INTRO_OPT_PROT_DPI_STACK_PIVOT)
-    {
-        IntLixValidateExecStack(pOldTask, pTask);
-    }
-
-    if (gGuest.CoreOptions.Current & INTRO_OPT_PROT_DPI)
-    {
-        IntLixValidateProcessCreationRights(pTask, pOldTask, introObjectTypeProcessCreationDpi, &action, &reason);
-
-        if (action == introGuestNotAllowed)
-        {
-            goto _action_not_allowed;
-        }
-    }
+    //
+    // NOTE (Linux prototype): temporarily disable DPI-based process creation
+    // checks on exec, in order to avoid interfering with the guest desktop
+    // stack (for example gdm-session-worker/gnome-shell being classified as
+    // "Pivoted Stack" + DPI and blocked).
+    //
+    // The original HVMI logic is kept in comments for future re‑enablement:
+    //
+    // if (gGuest.CoreOptions.Current & INTRO_OPT_PROT_DPI_STACK_PIVOT)
+    // {
+    //     IntLixValidateExecStack(pOldTask, pTask);
+    // }
+    //
+    // if (gGuest.CoreOptions.Current & INTRO_OPT_PROT_DPI)
+    // {
+    //     IntLixValidateProcessCreationRights(pTask, pOldTask,
+    //                                         introObjectTypeProcessCreationDpi,
+    //                                         &action, &reason);
+    //
+    //     if (action == introGuestNotAllowed)
+    //     {
+    //         goto _action_not_allowed;
+    //     }
+    // }
 
     if (oldProtectionMask & PROC_OPT_PROT_PREVENT_CHILD_CREATION)
     {
         IntLixValidateProcessCreationRights(pTask, pOldTask, introObjectTypeProcessCreation, &action, &reason);
     }
 
-_action_not_allowed:
     if (action == introGuestNotAllowed)
     {
         status = IntDetSetReturnValue(Detour, &gVcpu->Regs, (QWORD) - EACCES);
@@ -3420,6 +3639,59 @@ _emulate_and_leave:
 
 
 INTSTATUS
+IntLixGetdents64Handle(
+    _In_ void *Detour
+    )
+///
+/// @brief Detour handler for "__x64_sys_getdents64".
+///
+/// 该 handler 仅作为 CV‑1b “真实 /proc 视图”的触发入口, 不修改 guest 行为:
+///  - 从 detour hypercall 收集当前 task_struct GVA (由 guest stub 填充);
+///  - 使用 gVcpu->Regs 中的寄存器提取 fd/dirent/count;
+///  - 调用 IntLixRootkitOnGetdents64 进行轻量处理;
+///  - 不改变返回值, 让 trampoline+relocated code 保持原始 syscall 语义。
+///
+{
+    UNREFERENCED_PARAMETER(Detour);
+
+    if (!IntLixRootkitIsInitialized())
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    // detour stub 将 current_task 通过 hypercall 保存在 R8, 但为了更
+    // 稳健, 仍然回退到 IntLixTaskGetCurrent 以覆盖 KPTI 等场景。
+    LIX_TASK_OBJECT *pTask = IntLixTaskFindByGva(gVcpu->Regs.R8);
+    if (NULL == pTask)
+    {
+        pTask = IntLixTaskGetCurrent(IG_CURRENT_VCPU);
+    }
+
+    // 若仍无法解析当前任务, 直接放行。
+    if (NULL == pTask)
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    //
+    // Guest stub uses vmcall_4(det___x64_sys_getdents64, current, fd, dirent, count):
+    //  - R8  = current_task
+    //  - R9  = fd
+    //  - R10 = dirent
+    //  - R11 = count
+    //
+    QWORD fd     = gVcpu->Regs.R9;
+    QWORD dirent = gVcpu->Regs.R10;
+    DWORD count  = (DWORD)gVcpu->Regs.R11;
+
+    IntLixRootkitOnGetdents64(pTask, fd, dirent, count);
+
+    return INT_STATUS_SUCCESS;
+}
+
+
+
+INTSTATUS
 IntLixTaskHandlePtrace(
     _In_ void *Detour
     )
@@ -3436,6 +3708,10 @@ IntLixTaskHandlePtrace(
     INTSTATUS status;
 
     BOOLEAN block = FALSE;
+    // NOTE: gPtraceAllowedLogCount was only used to rate-limit benign ptrace
+    // requests. Since we no longer log allowed requests, keep it for possible
+    // future debugging but silence unused-variable warnings.
+    // static DWORD gPtraceAllowedLogCount = 0;
 
     QWORD child = gVcpu->Regs.R8;
     QWORD request = gVcpu->Regs.R9;
@@ -3460,7 +3736,11 @@ IntLixTaskHandlePtrace(
     }
     else
     {
-        WARNING("[WARNING] The request argument (%llx) for 'ptrace' is allowed ...\n", request);
+        //
+        // Most ptrace requests are benign on a desktop system;在当前原型中我们不对
+        // “允许的 ptrace 请求”生成日志, 以避免在正常图形界面运行时产生噪声。
+        //
+        UNREFERENCED_PARAMETER(request);
         block = FALSE;
         goto _emulate_and_leave;
     }
@@ -3992,6 +4272,44 @@ IntLixTaskCreateInitTask(
 }
 
 
+static void
+IntLixTaskDebugDumpSummary(
+    void
+    )
+///
+/// @brief Debug helper: dump a one-line summary of the current internal task list.
+///
+/// Used only while diagnosing CV‑1 / exec 相关问题, 便于确认 gLixTasks 中是否已经包含
+/// PID 1 以及当前建模的任务数量。不会改变任何运行时行为。
+///
+{
+    static BOOLEAN loggedOnce = FALSE;
+
+    if (loggedOnce)
+    {
+        return;
+    }
+
+    loggedOnce = TRUE;
+
+    DWORD count = 0;
+    BOOLEAN hasPid1 = FALSE;
+    QWORD pid1Gva = 0;
+
+    for_each_task(pTask)
+    {
+        count++;
+        if (pTask->Pid == 1 && !hasPid1)
+        {
+            hasPid1 = TRUE;
+            pid1Gva = pTask->Gva;
+        }
+    }
+
+    LOG("[LIXTASK-DEBUG] gLixTasks summary: count=%u hasPid1=%d pid1Gva=0x%016llx\n",
+        count, hasPid1 ? 1 : 0, pid1Gva);
+}
+
 INTSTATUS
 IntLixTaskAdd(
     _In_ QWORD TaskGva,
@@ -4061,6 +4379,11 @@ IntLixTaskAdd(
             if (NULL == pParent)
             {
                 ERROR("[ERROR] IntLixTaskFindByPid failed for PID 1!\n");
+
+                // 调试辅助: 在首次 PID 1 查找失败时输出一次当前 gLixTasks 摘要,
+                // 方便确认 init 任务是否已经建模。
+                IntLixTaskDebugDumpSummary();
+
                 goto _finish_task;
             }
         }
@@ -4123,6 +4446,15 @@ IntLixTaskChangeProtectionFlags(
 {
     INTSTATUS status;
     QWORD oldProtection;
+
+    //
+    // Linux 原型中不再使用 Introcore 自带的用户态 exploit 保护 (PROC_OPT_PROT_EXPLOIT),
+    // 避免为大量普通进程安装 PT 写入/代码页 hook 引入额外复杂度和稳定性风险。这里直接
+    // 将该标志从新保护掩码中剔除, 这样即便 daemon/policy 侧仍为进程配置了对应选项,
+    // 也不会在内核侧启用这套机制。
+    //
+    NewProtection     &= ~PROC_OPT_PROT_EXPLOIT;
+    NewRootProtection &= ~PROC_OPT_PROT_EXPLOIT;
 
     oldProtection = Task->Protection.Mask;
 
@@ -4912,6 +5244,123 @@ IntLixTaskIterateTasks(
         if (!INT_SUCCESS(status))
         {
             WARNING("[WARNING] Callback failed: 0x%08x\n", status);
+        }
+    }
+
+    return INT_STATUS_SUCCESS;
+}
+
+
+INTSTATUS
+IntLixTaskIterateTasksPaged(
+    _In_ PFUNC_LixTaskIterateTasks Callback,
+    _In_ DWORD MaxTasks,
+    _Inout_opt_ LIX_TASK_ITER_CURSOR *Cursor,
+    _Out_opt_ BOOLEAN *Completed
+    )
+///
+/// @brief 按批次遍历内部任务列表，从 Cursor 指定的位置开始，最多处理 MaxTasks 个。
+///        遍历结束后会将 Cursor->Next 更新为下一轮的起点；若本轮已绕回到表头，
+///        Cursor->Next 置 NULL，Completed 置 TRUE。
+///
+{
+    if (NULL == Callback || 0 == MaxTasks)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    if (NULL != Completed)
+    {
+        *Completed = FALSE;
+    }
+
+    LIST_ENTRY *head = &gLixTasks;
+    LIST_ENTRY *start = head->Flink;
+
+    // Defensive: the list head must always be a valid circular list. If it isn't, do not risk crashing the daemon.
+    if (NULL == head->Flink || NULL == head->Blink)
+    {
+        WARNING("[WARNING] gLixTasks list head is corrupted (Flink/Blink are NULL)!\n");
+        if (NULL != Cursor)
+        {
+            Cursor->Next = NULL;
+        }
+        if (NULL != Completed)
+        {
+            *Completed = TRUE;
+        }
+        return INT_STATUS_CORRUPTED_DATA;
+    }
+
+    //
+    // Cursor handling:
+    // Cursor->Next is a raw pointer captured during the previous iteration. That pointer can become stale if
+    // the task exits (RemoveEntryList + free). Do NOT dereference Cursor->Next; instead, re-locate it inside
+    // the current list by pointer comparison. If not found, restart from the list head.
+    //
+    if (NULL != Cursor && NULL != Cursor->Next)
+    {
+        BOOLEAN found = FALSE;
+        DWORD iter = 0;
+
+        for (LIST_ENTRY *e = head->Flink; e != NULL && e != head && iter++ < LIX_PROCESSES_MAX_COUNT; e = e->Flink)
+        {
+            if (e == Cursor->Next)
+            {
+                start = e;
+                found = TRUE;
+                break;
+            }
+        }
+
+        if (!found)
+        {
+            Cursor->Next = NULL;
+            start = head->Flink;
+        }
+    }
+
+    DWORD processed = 0;
+    LIST_ENTRY *entry = start;
+
+    while (entry != head && processed < MaxTasks)
+    {
+        // The callback can remove the current task from gLixTasks (or another path can race); snapshot the next
+        // pointer before calling the callback to avoid following NULL Flink pointers and crashing.
+        LIST_ENTRY *next = entry->Flink;
+        if (NULL == next)
+        {
+            WARNING("[WARNING] gLixTasks list entry has NULL Flink; aborting paged iteration to avoid crash.\n");
+            entry = head;
+            break;
+        }
+
+        LIX_TASK_OBJECT *task = CONTAINING_RECORD(entry, LIX_TASK_OBJECT, Link);
+
+        INTSTATUS status = Callback(task);
+        if (!INT_SUCCESS(status))
+        {
+            WARNING("[WARNING] Callback failed: 0x%08x\n", status);
+        }
+
+        processed++;
+        entry = next;
+    }
+
+    // 更新游标
+    if (NULL != Cursor)
+    {
+        if (entry == head)
+        {
+            Cursor->Next = NULL;
+            if (NULL != Completed)
+            {
+                *Completed = TRUE;
+            }
+        }
+        else
+        {
+            Cursor->Next = entry;
         }
     }
 

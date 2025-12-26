@@ -611,6 +611,8 @@ IntLixDrvCreateDriverObject(
     }
 
     memcpy(pDriver->Name, pLixMod + LIX_FIELD(Module, Name), pDriver->NameLength);
+    // Ensure the name is always NUL-terminated; some call sites rely on C string semantics.
+    *((char *)pDriver->Name + pDriver->NameLength) = 0;
     *((char *)pDriver->Name + pDriver->NameLength + 1) = 0;
 
     pDriver->NameHash = Crc32String(pDriver->Name, INITIAL_CRC_VALUE);

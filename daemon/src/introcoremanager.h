@@ -118,6 +118,10 @@ public:
 
 	INTSTATUS updateIntrocoreOptions( const HvmiSettings &settings );
 
+	// Public wrapper around the internal debug-command dispatcher.
+	// Used by other daemon components (for example, behavior baseline) to sync state into introcore.
+	void submitIntrocoreCommand( const std::string &command );
+
 	INTSTATUS CRWrite( DWORD CpuNumber, DWORD Cr, QWORD OldValue, QWORD NewValue, const bdvmi::Registers &regs,
 	                   INTRO_ACTION *Action );
 
@@ -363,7 +367,7 @@ private:
 
 	bool startTimer();
 
-	void runIntroCommand( const std::string &command );
+	INTSTATUS runIntroCommand( const std::string &command );
 
 	void saveLastEvent( INTRO_EVENT_TYPE eventType, void *event, const std::string &eventUUID );
 
@@ -453,11 +457,12 @@ private:
 
 	std::atomic_ushort                             currentCpu_{ 0 };
 	std::atomic_uint                               cachedCpuCount_{ 0 };
-	std::vector<std::pair<bool, bdvmi::Registers>> vcpuRegsCache_;
-	bool                                           setEip_{ true };
-	std::thread                                    timerThread_;
-	std::mutex                                     cacheMutex_;
-	bdvmi::EmulatorContext                         emulatorCtx_;
+		std::vector<std::pair<bool, bdvmi::Registers>> vcpuRegsCache_;
+		bool                                           setEip_{ true };
+		std::thread                                    timerThread_;
+		std::mutex                                     cacheMutex_;
+		std::mutex                                     introCommandMutex_;
+		bdvmi::EmulatorContext                         emulatorCtx_;
 	HvmiSettings &                                 settings_;
 	char                                           sessionId_[UUID_LENGTH + 1];
 	bool                                           isLastEventInUserspace_{ false };

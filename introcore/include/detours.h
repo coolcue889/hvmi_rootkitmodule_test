@@ -625,4 +625,44 @@ IntDetGetFunctionAddressByTag(
     _Out_ QWORD *FunctionAddress
     );
 
+///
+/// @brief      Check if a given guest address is the entry point of a function detoured by introcore (Linux).
+///
+/// 对于 Linux guest, 用于判断某个函数是否已经被 introcore 的 detour 机制 hook。
+/// 这在静态锚点检查中用于实现 detour‑aware 的前缀完整性比对: 若某个函数已经由
+/// introcore 正常 detour, 则该函数前缀 hash 与 T0 不一致时不应被视为 rootkit tamper。
+///
+/// @param[in]  FunctionAddress     要检查的函数入口 GVA。
+/// @param[out] HandlerAddress      可选, 如非 NULL, 返回该函数对应的 detour handler GVA。
+///
+/// @retval TRUE    若存在一个 DETOUR 其 FunctionAddress 等于给定地址。
+/// @retval FALSE   若未找到匹配的 detour 或当前 guest 非 Linux。
+///
+BOOLEAN
+IntDetIsLixDetourForFunction(
+    _In_ QWORD FunctionAddress,
+    _Out_opt_ QWORD *HandlerAddress
+    );
+
+///
+/// @brief Enable/disable Linux detour function prologue write protection (testing only).
+///
+/// Linux detours use memcloak + EPT write hooks to protect patched function prologues. By default, writes are denied
+/// unless they are recognized as legitimate text_poke/ftrace patches. For some static-anchor test PoCs (e.g. inline
+/// hook tests on a detoured function), it is useful to temporarily disable this protection and let the guest modify
+/// the detoured prologue bytes.
+///
+/// IMPORTANT: Disabling this weakens the protection and can allow a guest to bypass detours/visibility mechanisms.
+/// Only use in controlled test environments.
+///
+void
+IntDetSetLixDetourWriteProtectionEnabled(
+    _In_ BOOLEAN Enabled
+    );
+
+BOOLEAN
+IntDetGetLixDetourWriteProtectionEnabled(
+    void
+    );
+
 #endif // _DETOURS_H_

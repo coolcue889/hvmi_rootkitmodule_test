@@ -221,7 +221,14 @@ IntLixMsrHandleWrite(
     //
     if (Msr == IG_IA32_LSTAR && gGuest.OSType == introGuestLinux)
     {
-        IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourceLstarMsr, originator.Original.Driver);
+        INTRO_CPUCTX cpuCtx;
+        memzero(&cpuCtx, sizeof(cpuCtx));
+        cpuCtx.Valid = TRUE;
+        cpuCtx.Rip   = gVcpu->Regs.Rip;
+        cpuCtx.Cr3   = gVcpu->Regs.Cr3;
+        cpuCtx.Cpu   = gVcpu->Index;
+
+        IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourceLstarMsr, originator.Original.Driver, &cpuCtx);
     }
 
     return INT_STATUS_SUCCESS;

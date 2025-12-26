@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <vector>
 #include "rootkitanalyzer.h"
+#include "rootkitbehavior.h"
 
 
 #ifdef FUZZ_INTROCORE
@@ -102,72 +103,17 @@ std::u16string utf8ToUtf16( const char *s )
 	return ret;
 }
 
-static void trim( std::string &str )
-{
-	constexpr char ignored[] = "\n\r\t ";
+	static void trim( std::string &str )
+	{
+		constexpr char ignored[] = "\n\r\t ";
 
-	str.erase( 0, str.find_first_not_of( ignored ) );
-	str.erase( str.find_last_not_of( ignored ) + 1 );
-}
+		str.erase( 0, str.find_first_not_of( ignored ) );
+		str.erase( str.find_last_not_of( ignored ) + 1 );
+	}
 
-// 从一行 baseline 日志中解析 anchor 名称与 newValue (16 进制字符串)。
-// 仅支持 JSON Lines:
-//   {"time":"...","type":"anchor_tamper",...,"anchor":"XXX",...,"new":"0xYYYY",...}
-static bool parseAnchorAndNewFromBaselineLine( const std::string &line, std::string &anchorOut,
-                                               std::string &newValueOut )
-{
-	std::string lineTrimmed = line;
-	trim( lineTrimmed );
-	if ( lineTrimmed.empty() )
-		return false;
-
-	// 仅接受以 '{' 开头的 JSON 行。
-	if ( lineTrimmed[0] != '{' )
-		return false;
-
-	const std::string keyAnchor = "\"anchor\"";
-	const std::string keyNew    = "\"new\"";
-
-	auto posAnchor = lineTrimmed.find( keyAnchor );
-	auto posNew    = lineTrimmed.find( keyNew );
-
-	if ( posAnchor == std::string::npos || posNew == std::string::npos )
-		return false;
-
-	// 解析 "anchor":"XXX"
-	posAnchor = lineTrimmed.find( ':', posAnchor );
-	if ( posAnchor == std::string::npos )
-		return false;
-	auto valAnchorQuote1 = lineTrimmed.find( '"', posAnchor );
-	if ( valAnchorQuote1 == std::string::npos )
-		return false;
-	auto valAnchorQuote2 = lineTrimmed.find( '"', valAnchorQuote1 + 1 );
-	if ( valAnchorQuote2 == std::string::npos )
-		return false;
-	anchorOut = lineTrimmed.substr( valAnchorQuote1 + 1, valAnchorQuote2 - valAnchorQuote1 - 1 );
-
-	// 解析 "new":"0xYYYY"
-	posNew = lineTrimmed.find( ':', posNew );
-	if ( posNew == std::string::npos )
-		return false;
-	auto valNewQuote1 = lineTrimmed.find( '"', posNew );
-	if ( valNewQuote1 == std::string::npos )
-		return false;
-	auto valNewQuote2 = lineTrimmed.find( '"', valNewQuote1 + 1 );
-	if ( valNewQuote2 == std::string::npos )
-		return false;
-
-	newValueOut = lineTrimmed.substr( valNewQuote1 + 1, valNewQuote2 - valNewQuote1 - 1 );
-
-	trim( anchorOut );
-	trim( newValueOut );
-
-	return !anchorOut.empty() && !newValueOut.empty();
-}
-
-// Map ROOTKIT_EVENT_TYPE to a concise string used in daemon logs.
-static const char *rootkitEventTypeToString( ROOTKIT_EVENT_TYPE type )
-{
+	// Map ROOTKIT_EVENT_TYPE to a concise string used in daemon logs.
+	static const char *rootkitEventTypeToString( ROOTKIT_EVENT_TYPE type )
+	{
 	switch ( type ) {
 		case rkEventHiddenProcess:
 			return "hidden_process";
@@ -912,124 +858,43 @@ bool IntrocoreManager::newGuestNotification()
 
 	bdvmi::logger << bdvmi::DEBUG << "Domain status: new" << std::flush;
 
-	//
-	// Rootkit baseline T0: 尝试从外部基线文件加载静态锚点基线。
-	// 若文件不存在, 则提示管理员并暂时关闭静态锚点检测功能 (只保留其它检测机制)。
-	//
-	try
-	{
-		// 选择基线文件路径: 优先使用环境变量 HVMI_ROOTKIT_T0_BASELINE,
-		// 否则默认使用 /rootkit_t0_baseline.json。
-		const char *t0PathEnv = std::getenv("HVMI_ROOTKIT_T0_BASELINE");
-		std::string t0Path    = t0PathEnv ? t0PathEnv : "/rootkit_t0_baseline.json";
-
-		std::ifstream ifs(t0Path.c_str());
-		if (!ifs.is_open())
+		//
+		// Linux rootkit baseline (new persistence format):
+		//  - baseline is managed inside introcore and persisted via `!rk_bl_save/!rk_bl_load`
+		//    (default: /var/lib/hvmi/baseline/baseline.json + sidecars).
+		//  - on introspection start, auto-load the baseline if the default file exists;
+		//    otherwise keep static anchor checks disabled (administrator can create it on a clean snapshot).
+		//
 		{
-			bdvmi::logger << bdvmi::WARNING
-			              << "HVMI rootkit baseline: T0 file '" << t0Path
-			              << "' not found; static anchor detection will be temporarily disabled. "
-			              << "Please create this file on a clean snapshot and restart introspection."
-			              << std::flush;
+			const char *baselinePath = "/var/lib/hvmi/baseline/baseline.json";
+			std::ifstream ifs(baselinePath);
 
-			// 通过 debug 命令关闭静态锚点检测 (由 introcore 负责实际禁用逻辑)。
-			runIntroCommand("!rk_bl_disable");
-		}
-		else
-		{
-			//
-			// 仅支持 JSON T0 文件格式:
-			// {
-			//   "version": 1,
-			//   "anchors": {
-			//      "sys_call_table_base": "0x...",
-			//      ...
-			//   }
-			// }
-			// 这里采用简单的行级解析: 从每一行提取 "anchor_name": "0x...".
-			//
-			std::string line;
-			bool        anyAnchor = false;
-
-			while (std::getline(ifs, line))
-			{
-				trim(line);
-				if (line.empty())
-				{
-					continue;
-				}
-
-				auto firstQuote = line.find('"');
-				if (firstQuote == std::string::npos)
-				{
-					continue;
-				}
-
-				auto secondQuote = line.find('"', firstQuote + 1);
-				if (secondQuote == std::string::npos)
-				{
-					continue;
-				}
-
-				std::string anchor = line.substr(firstQuote + 1, secondQuote - firstQuote - 1);
-
-				auto colonPos = line.find(':', secondQuote);
-				if (colonPos == std::string::npos)
-				{
-					continue;
-				}
-
-				auto valQuote1 = line.find('"', colonPos);
-				if (valQuote1 == std::string::npos)
-				{
-					continue;
-				}
-
-				auto valQuote2 = line.find('"', valQuote1 + 1);
-				if (valQuote2 == std::string::npos)
-				{
-					continue;
-				}
-
-				std::string valStr = line.substr(valQuote1 + 1, valQuote2 - valQuote1 - 1);
-				trim(valStr);
-				if (valStr.empty())
-				{
-					continue;
-				}
-
-				// 构造等价的 debug 命令: !rk_bl_merge <anchor> <value>
-				std::string cmd = "!rk_bl_merge " + anchor + " " + valStr;
-				runIntroCommand(cmd);
-				anyAnchor = true;
-			}
-
-			if (anyAnchor)
+			if (ifs.is_open())
 			{
 				bdvmi::logger << bdvmi::INFO
-				              << "HVMI rootkit baseline: T0 static anchors loaded from '" << t0Path << "'"
+				              << "HVMI rootkit baseline: loading baseline from '" << baselinePath << "'"
 				              << std::flush;
 
-				// 成功从 T0 文件加载所有静态锚点后, 默认启用静态锚点检测。
-				runIntroCommand("!rk_bl_enable");
+				const INTSTATUS st = runIntroCommand("!rk_bl_load");
+				if (!INT_SUCCESS(st))
+				{
+					bdvmi::logger << bdvmi::ERROR
+					              << "HVMI rootkit baseline: load failed (0x" << std::hex << std::showbase << st
+					              << "); static anchor checks will remain disabled"
+					              << std::flush;
+					(void)runIntroCommand("!rk_bl_disable");
+				}
 			}
 			else
 			{
 				bdvmi::logger << bdvmi::WARNING
-				              << "HVMI rootkit baseline: T0 file '" << t0Path
-				              << "' contained no anchors; static anchor detection will be disabled."
+				              << "HVMI rootkit baseline: baseline file '" << baselinePath
+				              << "' not found; static anchor checks remain disabled. "
+				              << "Create it on a clean snapshot using !rk_bl_capture_t0 + !rk_bl_save."
 				              << std::flush;
-				runIntroCommand("!rk_bl_disable");
+				(void)runIntroCommand("!rk_bl_disable");
 			}
 		}
-	}
-	catch (...)
-	{
-		bdvmi::logger << bdvmi::WARNING
-		              << "HVMI rootkit baseline: exception while loading T0 baseline; "
-		              << "static anchor detection may not reflect external file."
-		              << std::flush;
-	}
 
 	updateExceptions();
 
@@ -2250,8 +2115,10 @@ INTSTATUS IntrocoreManager::IntUnregisterXcrWriteHandler( void *GuestHandle )
 	return INT_STATUS_SUCCESS;
 }
 
-void IntrocoreManager::runIntroCommand( const std::string &command )
+INTSTATUS IntrocoreManager::runIntroCommand( const std::string &command )
 {
+	std::lock_guard<std::mutex> lock( introCommandMutex_ );
+
 	std::regex rgx( "[\\r\\t\\n ]+" );
 
 	std::sregex_token_iterator iter( command.begin(), command.end(), rgx, -1 ), end;
@@ -2259,7 +2126,7 @@ void IntrocoreManager::runIntroCommand( const std::string &command )
 	std::vector<std::string> tokens( iter, end );
 
 	if ( tokens.empty() ) // empty line?
-		return;
+		return INT_STATUS_SUCCESS;
 
 	std::vector<char *> cStyleStrArray( tokens.size() );
 
@@ -2268,10 +2135,25 @@ void IntrocoreManager::runIntroCommand( const std::string &command )
 
 	bdvmi::logger << bdvmi::DEBUG << "Sending introcore command: " << command << std::flush;
 
-	iface_.DebugProcessCommand( this, 0, tokens.size(), &cStyleStrArray[0] );
+	const INTSTATUS ret = iface_.DebugProcessCommand( this, 0, static_cast<DWORD>(tokens.size()), &cStyleStrArray[0] );
+
+	if ( !INT_SUCCESS( ret ) )
+	{
+		bdvmi::logger << bdvmi::ERROR
+		              << "Introcore command failed (0x" << std::hex << std::showbase << ret
+		              << "): " << command
+		              << std::flush;
+	}
 
 	for ( size_t i = 0; i < tokens.size(); ++i )
 		free( cStyleStrArray[i] );
+
+	return ret;
+}
+
+void IntrocoreManager::submitIntrocoreCommand( const std::string &command )
+{
+	(void)runIntroCommand( command );
 }
 
 void IntrocoreManager::BugCheck()
@@ -4079,6 +3961,8 @@ void IntrocoreManager::debugCommandsCallback()
 		return;
 	}
 
+	bdvmi::logger << bdvmi::INFO << "Debug pipe listening on: " << inPipe << std::flush;
+
 	struct pollfd fd           = {};
 	constexpr int timeoutMsecs = 500;
 
@@ -4130,432 +4014,58 @@ void IntrocoreManager::debugCommandsCallback()
 					if ( command.empty() ) // Just whitespace between newlines
 						continue;
 
-					if ( command == "trace" )
+					if ( command == "trace" ) {
 						bdvmi::logger.trace( true );
-					else if ( command == "notrace" )
+					} else if ( command == "notrace" ) {
 						bdvmi::logger.trace( false );
-					else if ( command == "stats" )
+					} else if ( command == "stats" ) {
 						bdvmi::StatsCollector::instance().enable( true );
-					else if ( command == "nostats" )
+					} else if ( command == "nostats" ) {
 						bdvmi::StatsCollector::instance().enable( false );
-					else if ( command == "dumpstats" )
+					} else if ( command == "dumpstats" ) {
 						bdvmi::StatsCollector::instance().dump();
-					else if ( command == "rk_save_t0" )
-					{
-						// 生成 Linux rootkit T0 基线文件:
-						//  - 调用 ExportRootkitBaselineT0 导出当前 T0 值
-						//  - 以 JSON 形式写入 T0 文件 (路径由 HVMI_ROOTKIT_T0_BASELINE 或默认值指定)
-						//  - 写完后通过 debug 命令启用静态锚点检测
-						if ( !iface_.ExportRootkitBaselineT0 ) {
-							bdvmi::logger << bdvmi::WARNING
-							              << "rk_save_t0: ExportRootkitBaselineT0 API not available"
-							              << std::flush;
-						} else {
-							INTRO_LIX_RK_T0_BASELINE baseline = {};
-							INTSTATUS status =
-							    iface_.ExportRootkitBaselineT0( this, &baseline, sizeof( baseline ) );
-
-							if ( !INT_SUCCESS( status ) ) {
-								bdvmi::logger << bdvmi::WARNING
-								              << "rk_save_t0: ExportRootkitBaselineT0 failed: 0x"
-								              << std::hex << std::showbase << status << std::flush;
-							} else {
-								const char *t0PathEnv = std::getenv( "HVMI_ROOTKIT_T0_BASELINE" );
-								std::string t0Path    = t0PathEnv ? t0PathEnv : "/rootkit_t0_baseline.json";
-
-								std::ofstream ofs( t0Path.c_str(), std::ios::out | std::ios::trunc );
-								if ( !ofs.is_open() ) {
-									bdvmi::logger << bdvmi::WARNING
-									              << "rk_save_t0: failed to open T0 file '" << t0Path << "'"
-									              << std::flush;
-								} else {
-									//
-									// 使用简单 JSON 结构存储当前 T0 基线:
-									// {
-									//   "version": 1,
-									//   "anchors": {
-									//      "sys_call_table_base": "0x....",
-									//      ...
-									//   }
-									// }
-									//
-									ofs << "{\n";
-									ofs << "  \"version\": 2,\n";
-									ofs << "  \"anchors\": {\n";
-
-									bool first = true;
-									auto emitAnchor = [&]( const char *name, unsigned long long value ) {
-										if ( !first ) {
-											ofs << ",\n";
-										}
-										first = false;
-										ofs << "    \"" << name << "\": \"0x" << std::hex << value << std::dec << "\"";
-									};
-
-									auto emitPointerAnchor = [&]( const char *name, bool valid, unsigned long long absoluteValue ) {
-										if ( !valid ) {
-											return;
-										}
-
-										unsigned long long storedValue = absoluteValue;
-										if ( baseline.KernelBaseValid ) {
-											storedValue = absoluteValue - baseline.KernelBase;
-										}
-
-										emitAnchor( name, storedValue );
-									};
-
-									if ( baseline.SyscallTableBaseValid ) {
-										emitPointerAnchor( "sys_call_table_base", true, baseline.SyscallTableBase );
-									}
-
-									if ( baseline.SyscallTableHashValid ) {
-										emitAnchor( "sys_call_table_hash", baseline.SyscallTableHash );
-									}
-
-									if ( baseline.MsrLstarValid ) {
-										emitAnchor( "IA32_LSTAR", baseline.MsrLstar );
-									}
-
-									if ( baseline.ModulesHeadValid ) {
-										emitPointerAnchor( "modules_head", true, baseline.ModulesHead );
-									}
-
-									if ( baseline.TasklistHeadValid ) {
-										emitPointerAnchor( "tasklist_head", true, baseline.TasklistHead );
-									}
-
-									if ( baseline.FuncCommitCredsValid ) {
-										emitAnchor( "func_commit_creds", baseline.FuncCommitCredsHash );
-									}
-
-									if ( baseline.FuncPrepareKernelCredValid ) {
-										emitAnchor( "func_prepare_kernel_cred", baseline.FuncPrepareKernelCredHash );
-									}
-
-									if ( baseline.FuncCopyCredsValid ) {
-										emitAnchor( "func_copy_creds", baseline.FuncCopyCredsHash );
-									}
-
-									if ( baseline.FuncExitCredsValid ) {
-										emitAnchor( "func_exit_creds", baseline.FuncExitCredsHash );
-									}
-
-									if ( baseline.FuncAuditAllocValid ) {
-										emitAnchor( "func_audit_alloc", baseline.FuncAuditAllocHash );
-									}
-
-									if ( baseline.FuncSysGetdents64Valid ) {
-										emitAnchor( "func_sys_getdents64", baseline.FuncSysGetdents64Hash );
-									}
-
-									if ( baseline.FuncFilldirValid ) {
-										emitAnchor( "func_filldir", baseline.FuncFilldirHash );
-									}
-
-									if ( baseline.FuncSysReadValid ) {
-										emitAnchor( "func_sys_read", baseline.FuncSysReadHash );
-									}
-
-									if ( baseline.FuncSysWriteValid ) {
-										emitAnchor( "func_sys_write", baseline.FuncSysWriteHash );
-									}
-
-									if ( baseline.FuncSysOpenValid ) {
-										emitAnchor( "func_sys_open", baseline.FuncSysOpenHash );
-									}
-
-									if ( baseline.FuncSysGetdentsValid ) {
-										emitAnchor( "func_sys_getdents", baseline.FuncSysGetdentsHash );
-									}
-
-									if ( baseline.FuncSysKillValid ) {
-										emitAnchor( "func_sys_kill", baseline.FuncSysKillHash );
-									}
-
-									if ( baseline.FuncVfsReadValid ) {
-										emitAnchor( "func_vfs_read", baseline.FuncVfsReadHash );
-									}
-
-									if ( baseline.FuncVfsWriteValid ) {
-										emitAnchor( "func_vfs_write", baseline.FuncVfsWriteHash );
-									}
-
-									if ( baseline.FuncVfsStatxValid ) {
-										emitAnchor( "func_vfs_statx", baseline.FuncVfsStatxHash );
-									}
-
-									if ( baseline.FuncDLookupValid ) {
-										emitAnchor( "func___d_lookup", baseline.FuncDLookupHash );
-									}
-
-									if ( baseline.FuncFillonedirValid ) {
-										emitAnchor( "func_fillonedir", baseline.FuncFillonedirHash );
-									}
-
-									if ( baseline.FuncFilldir64Valid ) {
-										emitAnchor( "func_filldir64", baseline.FuncFilldir64Hash );
-									}
-
-									if ( baseline.FuncFindTaskByVpidValid ) {
-										emitAnchor( "func_find_task_by_vpid", baseline.FuncFindTaskByVpidHash );
-									}
-
-									if ( baseline.FuncDoExitValid ) {
-										emitAnchor( "func_do_exit", baseline.FuncDoExitHash );
-									}
-
-									if ( baseline.FuncDoForkValid ) {
-										emitAnchor( "func_do_fork", baseline.FuncDoForkHash );
-									}
-
-									if ( baseline.FuncModuleAllocValid ) {
-										emitAnchor( "func_module_alloc", baseline.FuncModuleAllocHash );
-									}
-
-									if ( baseline.FuncDoInitModuleValid ) {
-										emitAnchor( "func_do_init_module", baseline.FuncDoInitModuleHash );
-									}
-
-									if ( baseline.FuncLoadModuleValid ) {
-										emitAnchor( "func_load_module", baseline.FuncLoadModuleHash );
-									}
-
-									if ( baseline.FuncSysDeleteModuleValid ) {
-										emitAnchor( "func_sys_delete_module", baseline.FuncSysDeleteModuleHash );
-									}
-
-									if ( baseline.FuncKallsymsLookupNameValid ) {
-										emitAnchor( "func_kallsyms_lookup_name", baseline.FuncKallsymsLookupNameHash );
-									}
-
-									if ( baseline.FuncLoadElfBinaryValid ) {
-										emitAnchor( "func_load_elf_binary", baseline.FuncLoadElfBinaryHash );
-									}
-
-									if ( baseline.FuncExt4ReaddirValid ) {
-										emitAnchor( "func_ext4_readdir", baseline.FuncExt4ReaddirHash );
-									}
-
-									if ( baseline.FuncDcacheReaddirValid ) {
-										emitAnchor( "func_dcache_readdir", baseline.FuncDcacheReaddirHash );
-									}
-
-									if ( baseline.FuncProcRootReaddirValid ) {
-										emitAnchor( "func_proc_root_readdir", baseline.FuncProcRootReaddirHash );
-									}
-
-									if ( baseline.FuncProcPidReaddirValid ) {
-										emitAnchor( "func_proc_pid_readdir", baseline.FuncProcPidReaddirHash );
-									}
-
-									if ( baseline.FuncNextTgidValid ) {
-										emitAnchor( "func_next_tgid", baseline.FuncNextTgidHash );
-									}
-
-									if ( baseline.FuncTcp4SeqShowValid ) {
-										emitAnchor( "func_tcp4_seq_show", baseline.FuncTcp4SeqShowHash );
-									}
-
-									if ( baseline.FuncUdp4SeqShowValid ) {
-										emitAnchor( "func_udp4_seq_show", baseline.FuncUdp4SeqShowHash );
-									}
-
-									if ( baseline.FuncIpRcvValid ) {
-										emitAnchor( "func_ip_rcv", baseline.FuncIpRcvHash );
-									}
-
-									if ( baseline.FuncInetIoctlValid ) {
-										emitAnchor( "func_inet_ioctl", baseline.FuncInetIoctlHash );
-									}
-
-									ofs << "\n  }\n}\n";
-
-									ofs.close();
-
-									bdvmi::logger << bdvmi::INFO
-									              << "rk_save_t0: T0 baseline written to '" << t0Path << "'"
-									              << std::flush;
-
-									// 写完后启用静态锚点检测。
-									runIntroCommand( "!rk_bl_enable" );
-								}
-							}
-						}
-					}
-					else if ( command.rfind( "rk_bl_list_log", 0 ) == 0 )
-					{
-						// 列出 baseline 日志中的 AnchorTamper 记录, 以便管理员从中选择要合并的条目。
-						const char *logPathEnv = std::getenv( "HVMI_ROOTKIT_BASELINE_LOG" );
-						std::string logPath    = logPathEnv ? logPathEnv : "rootkit_baseline.json";
-
-						std::ifstream ifs( logPath.c_str() );
-						if ( !ifs.is_open() ) {
-							bdvmi::logger << bdvmi::WARNING
-							              << "rk_bl_list_log: failed to open baseline log '" << logPath << "'"
-							              << std::flush;
-						} else {
-							std::string line;
-							size_t      idx = 0;
-
-							while ( std::getline( ifs, line ) ) {
-								std::string anchorDummy, newDummy;
-								if ( !parseAnchorAndNewFromBaselineLine( line, anchorDummy, newDummy ) )
-									continue;
-
-								bdvmi::logger << bdvmi::INFO << "[" << idx << "] " << line << std::flush;
-								++idx;
-							}
-
-							if ( idx == 0 ) {
-								bdvmi::logger << bdvmi::INFO
-								              << "rk_bl_list_log: no AnchorTamper entries found in log"
-								              << std::flush;
-							}
-						}
-					}
-					else if ( command.rfind( "rk_bl_merge_log", 0 ) == 0 )
-					{
-						// 语法: rk_bl_merge_log <index>[,<index>...]
-						// 从 baseline 日志中选中多个 AnchorTamper 记录, 提取 (anchor, newValue),
-						// 然后通过 !rk_bl_merge <anchor> <newValueHex> 命令合并到当前基线视图。
-
-						// 提取 "index,..."
-						std::string::size_type posSpace = command.find( ' ' );
-						if ( posSpace == std::string::npos || posSpace + 1 >= command.size() ) {
-							bdvmi::logger << bdvmi::WARNING
-							              << "rk_bl_merge_log: usage: rk_bl_merge_log <index>[,<index>...]"
-							              << std::flush;
-						} else {
-							std::string idxStr = command.substr( posSpace + 1 );
-							trim( idxStr );
-
-							if ( idxStr.empty() ) {
-								bdvmi::logger << bdvmi::WARNING
-								              << "rk_bl_merge_log: missing index list" << std::flush;
-							} else {
-								// 解析逗号分隔的 index 列表。
-								std::vector<size_t> indices;
-								std::stringstream   ss( idxStr );
-								std::string         tok;
-
-								while ( std::getline( ss, tok, ',' ) ) {
-									trim( tok );
-									if ( tok.empty() )
-										continue;
-
-									char *endp       = nullptr;
-									long long idxVal = strtoll( tok.c_str(), &endp, 10 );
-									if ( endp == tok.c_str() || *endp != '\0' || idxVal < 0 ) {
-										bdvmi::logger << bdvmi::WARNING
-										              << "rk_bl_merge_log: invalid index '" << tok << "'"
-										              << std::flush;
-									} else {
-										indices.push_back( static_cast<size_t>( idxVal ) );
-									}
-								}
-
-								if ( indices.empty() ) {
-									bdvmi::logger << bdvmi::WARNING
-									              << "rk_bl_merge_log: no valid indices found in '" << idxStr << "'"
-									              << std::flush;
-								} else {
-									const char *logPathEnv = std::getenv( "HVMI_ROOTKIT_BASELINE_LOG" );
-									std::string logPath    = logPathEnv ? logPathEnv : "rootkit_baseline.json";
-
-									// 先收集所有 AnchorTamper 行, 便于按索引访问。
-									std::ifstream ifs( logPath.c_str() );
-									if ( !ifs.is_open() ) {
-										bdvmi::logger
-										    << bdvmi::WARNING
-										    << "rk_bl_merge_log: failed to open baseline log '" << logPath << "'"
-										    << std::flush;
-									} else {
-										std::vector<std::string> entries;
-										std::string              line;
-
-										while ( std::getline( ifs, line ) ) {
-											std::string anchorDummy, newDummy;
-											if ( !parseAnchorAndNewFromBaselineLine( line, anchorDummy, newDummy ) )
-												continue;
-											entries.push_back( line );
-										}
-
-										if ( entries.empty() ) {
-											bdvmi::logger << bdvmi::WARNING
-											              << "rk_bl_merge_log: no AnchorTamper entries in log '"
-											              << logPath << "'" << std::flush;
-										} else {
-											const std::string keyAnchor = "anchor=";
-											const std::string keyNew    = " new=0x";
-
-											// 状态文件: 与 baseline log 同名, 追加 ".status" 后缀。
-											std::string statusPath = logPath + ".status";
-											std::ofstream statusOfs( statusPath.c_str(),
-											                         std::ios::out | std::ios::app );
-											if ( !statusOfs.is_open() ) {
-												bdvmi::logger
-												    << bdvmi::WARNING
-												    << "rk_bl_merge_log: failed to open status log '"
-												    << statusPath << "'" << std::flush;
-											}
-
-											for ( size_t targetIdx : indices ) {
-												if ( targetIdx >= entries.size() ) {
-													bdvmi::logger
-													    << bdvmi::WARNING
-													    << "rk_bl_merge_log: index " << targetIdx
-													    << " out of range (entries=" << entries.size() << ")"
-													    << std::flush;
-													continue;
-												}
-
-												const std::string &entry = entries[targetIdx];
-
-												std::string anchor;
-												std::string valStr;
-
-												if ( !parseAnchorAndNewFromBaselineLine( entry, anchor, valStr ) ) {
-													bdvmi::logger
-													    << bdvmi::WARNING
-													    << "rk_bl_merge_log: invalid log format at index "
-													    << targetIdx << ", line='" << entry << "'"
-													    << std::flush;
-													continue;
-												}
-
-												std::string mergeCmd =
-												    "!rk_bl_merge " + anchor + " " + valStr;
-
-												bdvmi::logger << bdvmi::INFO
-												              << "rk_bl_merge_log: merging index " << targetIdx
-												              << " -> " << mergeCmd << std::flush;
-
-												runIntroCommand( mergeCmd );
-
-												// 在状态文件中记录本次合并操作, 便于后续审计。
-												if ( statusOfs.is_open() ) {
-													statusOfs << "{"
-													          << "\"idx\":" << targetIdx
-													          << ",\"state\":\"approved\""
-													          << ",\"anchor\":\"" << anchor << "\""
-													          << ",\"new\":\"" << valStr << "\""
-													          << "}"
-													          << std::endl;
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-					else if ( command[0] == '!' )
+					} else if ( command == "rk_save_t0" ) {
+						// Backward-compatible wrapper: capture a clean T0 baseline and persist it using the
+						// new baseline format handled by introcore (!rk_bl_save/!rk_bl_load).
+						bdvmi::logger << bdvmi::INFO
+						              << "rk_save_t0: capturing T0 baseline and saving it (new format)"
+						              << std::flush;
+						runIntroCommand( "!rk_bl_capture_t0" );
+						runIntroCommand( "!rk_bl_save" );
+					} else if ( command == "rk_beh_reload" ) {
+						const bool ok = RootkitBehaviorBaseline::instance().reloadPolicy();
+						bdvmi::logger << ( ok ? bdvmi::INFO : bdvmi::WARNING )
+						              << "BDINT [rootkit-behavior]: policy reload "
+						              << ( ok ? "OK" : "FAILED" ) << std::flush;
+					} else if ( command == "rk_beh_status" ) {
+						const auto st = RootkitBehaviorBaseline::instance().getStatus();
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [rootkit-behavior]: policy_loaded=" << ( st.policyLoaded ? 1 : 0 )
+						              << " version=" << std::dec << st.policyVersion
+						              << " active_keys=" << std::dec << st.activeKeys
+						              << " pending_expired=" << std::dec << st.pendingExpiredKeys
+						              << " flush_sec=" << std::dec << st.flushIntervalSec
+						              << " max_entries=" << std::dec << st.maxEntries
+						              << " policy_path='" << st.policyPath << "'"
+						              << " agg_log_path='" << st.aggLogPath << "'"
+						              << std::flush;
+					} else if ( command == "rk_beh_clear" ) {
+						RootkitBehaviorBaseline::instance().clear();
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [rootkit-behavior]: cleared in-memory aggregation state"
+						              << std::flush;
+					} else if ( command == "rk_beh_flush" ) {
+						RootkitBehaviorBaseline::instance().flushAllNow();
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [rootkit-behavior]: flushed all current windows"
+						              << std::flush;
+					} else if ( command[0] == '!' ) {
 						runIntroCommand( command );
-					else
+					} else {
 						bdvmi::logger << bdvmi::WARNING
 						              << "Unsupported debug command received: " << command
 						              << std::flush;
+					}
 				}
 			}
 		}

@@ -61,6 +61,7 @@ target_sources(${CMAKE_PROJECT_NAME}
 	src/hvmitooltask.cpp
 	src/introcoremanager.cpp
 	src/rootkitanalyzer.cpp
+	src/rootkitbehavior.cpp
 	src/main.cpp
 	)
 

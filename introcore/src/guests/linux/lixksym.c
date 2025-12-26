@@ -4,6 +4,11 @@
  */
 #include "lixksym.h"
 #include "guests.h"
+#include "lixprocess.h"
+#include "lixrootkit.h"
+
+QWORD
+IntLixDetourGetCallerRip(void);
 
 
 #define KSYM_NUM_SYMBOLS_CAP        200000  ///< The maximum number of symbols allowed to be in kallsyms.
@@ -1471,4 +1476,40 @@ IntKsymFindByName(
     }
 
     return 0;
+}
+
+
+INTSTATUS
+IntLixKsymLookupHandle(
+    _In_ void *Detour
+    )
+///
+/// @brief Detour 回调: 监控对 kallsyms_lookup_name 的调用。
+///
+/// 当前实现非常轻量:
+///  - 从 detours hypercall 中提取符号名指针 (R8) 与 CallerRip；
+///  - 尝试解析当前 CPU 上运行的进程对象；
+///  - 将这些上下文转交给 rootkit 子系统，由后者决定是否、以及如何
+///    记录“可疑符号枚举”行为。
+///
+{
+    UNREFERENCED_PARAMETER(Detour);
+
+    if (!IntLixRootkitIsInitialized())
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    //
+    // 通过 per‑CPU current_task 找到当前任务对象。若解析失败，则允许 Task 为 NULL，
+    // rootkit 侧会退化为仅基于模块视角做分析。
+    //
+    LIX_TASK_OBJECT *pTask = IntLixTaskGetCurrent(IG_CURRENT_VCPU);
+
+    const QWORD nameGva   = gVcpu->Regs.R8;   // vmcall_1(det_kallsyms_lookup_name, name)
+    const QWORD callerRip = IntLixDetourGetCallerRip();
+
+    IntLixRootkitOnKsymLookup(pTask, nameGva, callerRip);
+
+    return INT_STATUS_SUCCESS;
 }

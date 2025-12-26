@@ -33,4 +33,10 @@ IntKsymUninit(
     void
     );
 
+// Detour callback for kallsyms_lookup_name (Linux rootkit /行为视图用途)。
+INTSTATUS
+IntLixKsymLookupHandle(
+    _In_ void *Detour
+    );
+
 #endif

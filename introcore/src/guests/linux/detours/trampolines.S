@@ -157,6 +157,7 @@ _direct_ret:
     ret
 
 def_tramp                   commit_creds                            commit_creds_jmp
+def_tramp                   kallsyms_lookup_name                    kallsyms_lookup_name_jmp
 
 def_tramp                   arch_jump_label_transform               arch_jump_label_transform_jmp
 
@@ -198,6 +199,16 @@ def_tramp_param_override    rdi complete_signal complete_signal_jmp
 def_tramp_fn_hijack mprotect_fixup  vma_wants_writenotify   mprotect_fixup_vma_wants_writenotify    mprotect_fixup_vma_wants_writenotify_jmp
 def_tramp_fn_hijack do_munmap       rb_erase                do_munmap_rb_erase                      do_munmap_rb_erase_jmp
 def_tramp_fn_hijack vma_adjust      rb_erase                vma_adjust_rb_erase                     vma_adjust_rb_erase_jmp
-
-
-
+def_tramp                   nf_register_net_hook                   nf_register_net_hook_jmp
+def_tramp                   nf_unregister_net_hook                 nf_unregister_net_hook_jmp
+def_tramp                   __x64_sys_bpf                           __x64_sys_bpf_jmp
+def_tramp                   sys_bpf                                 sys_bpf_jmp
+def_tramp                   __x64_sys_getdents64                    __x64_sys_getdents64_jmp
+def_tramp                   register_ftrace_function                register_ftrace_function_jmp
+def_tramp                   unregister_ftrace_function              unregister_ftrace_function_jmp
+def_tramp                   register_kprobe                         register_kprobe_jmp
+def_tramp                   unregister_kprobe                       unregister_kprobe_jmp
+def_tramp                   register_kretprobe                      register_kretprobe_jmp
+def_tramp                   unregister_kretprobe                    unregister_kretprobe_jmp
+def_tramp                   do_init_module                          do_init_module_jmp
+def_tramp                   free_module                             free_module_jmp

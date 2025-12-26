@@ -134,7 +134,12 @@ IntLixProcGetProtOption(
 {
     UNREFERENCED_PARAMETER(Process);
 
-    return INTRO_OPT_PROT_UM_MISC_PROCS;
+    //
+    // 在当前 rootkit 原型中, 不再使用 Introcore 自带的用户态 exploit 防护 (UM_MISC_PROCS 等),
+    // 以避免为大量普通进程安装 PT 写入 hook 从而触发页表写入 fast‑path 的已知边界问题。
+    // 因此这里返回 0, 表示“未启用任何额外的用户态保护选项”, 仅保留内核态的 rootkit 检测逻辑。
+    //
+    return 0;
 }
 
 static __forceinline BOOLEAN
@@ -183,6 +188,11 @@ typedef INTSTATUS
 (*PFUNC_LixTaskIterateTasks)(
     _In_ LIX_TASK_OBJECT *Task
     );
+
+typedef struct _LIX_TASK_ITER_CURSOR
+{
+    LIST_ENTRY *Next;   ///< 下次迭代的起始节点；NULL 表示从头开始
+} LIX_TASK_ITER_CURSOR;
 
 INTSTATUS
 IntLixTaskGetUserStack(
@@ -332,6 +342,14 @@ IntLixTaskDumpProtected(
 INTSTATUS
 IntLixTaskIterateTasks(
     _In_ PFUNC_LixTaskIterateTasks Callback
+    );
+
+INTSTATUS
+IntLixTaskIterateTasksPaged(
+    _In_ PFUNC_LixTaskIterateTasks Callback,
+    _In_ DWORD MaxTasks,
+    _Inout_opt_ LIX_TASK_ITER_CURSOR *Cursor,
+    _Out_opt_ BOOLEAN *Completed
     );
 
 void
