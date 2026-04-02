@@ -1,0 +1,10 @@
+prefix=/home/vmi/feature_fix_install
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libbdvmi
+Description: A C++ library for virtual machine introspection
+Version: 1.0
+Libs: -L${libdir} -lbdvmi
+Cflags: -I${includedir}
