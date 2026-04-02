@@ -823,6 +823,83 @@ typedef INTSTATUS
     );
 
 ///
+/// @brief  Optional hint API used by introcore policies to request temporary OPEN of a hot page.
+///
+/// This API is intended for EPT optimization paths where introcore decides that a page can be temporarily opened
+/// (soft-disable) and deferred verification will preserve detection semantics.
+///
+/// @param[in] GuestHandle  Integrator-specific guest identifier.
+/// @param[in] EptIndex     EPTP index for the target view.
+/// @param[in] Address      Guest physical page address (page aligned).
+/// @param[in] Access       Access class mask (combination of #IG_EPT_HOOK_TYPE values).
+/// @param[in] WindowMs     OPEN window in milliseconds; 0 means "use runtime default".
+/// @param[in] Reason       Opaque reason bits for deferred-verify routing.
+/// @param[in] Family       Optional family hint (0 if unknown).
+///
+/// @returns #INT_STATUS_SUCCESS if request accepted.
+/// @returns #INT_STATUS_NOT_SUPPORTED if backend does not support the optimization path.
+/// @returns #INT_STATUS_OPERATION_NOT_IMPLEMENTED if API is not implemented by integrator.
+///
+typedef INTSTATUS
+(*PFUNC_IntEptOptRequestOpen)(
+    _In_ void *GuestHandle,
+    _In_ DWORD EptIndex,
+    _In_ QWORD Address,
+    _In_ IG_EPT_ACCESS Access,
+    _In_ DWORD WindowMs,
+    _In_ DWORD Reason,
+    _In_ DWORD Family
+    );
+
+///
+/// @brief  Optional API used by introcore to register hook-page lifecycle policy into the EPT optimization engine.
+///
+/// @param[in] GuestHandle  Integrator-specific guest identifier.
+/// @param[in] EptIndex     EPTP index for the target view.
+/// @param[in] Address      Guest physical page address (page aligned).
+/// @param[in] Access       Access class mask (combination of #IG_EPT_HOOK_TYPE values).
+/// @param[in] Family       Hook family identifier (0 if unknown).
+/// @param[in] Mode         Effective lifecycle mode for this family/page/access entry.
+///
+/// @returns #INT_STATUS_SUCCESS if registration is accepted.
+/// @returns #INT_STATUS_NOT_SUPPORTED if backend does not support this contract path.
+/// @returns #INT_STATUS_OPERATION_NOT_IMPLEMENTED if API is not implemented by integrator.
+///
+typedef INTSTATUS
+(*PFUNC_IntEptOptRegisterHookPage)(
+    _In_ void *GuestHandle,
+    _In_ DWORD EptIndex,
+    _In_ QWORD Address,
+    _In_ IG_EPT_ACCESS Access,
+    _In_ DWORD Family,
+    _In_ DWORD Mode
+    );
+
+///
+/// @brief  Optional API used by introcore to unregister a previously registered hook-page lifecycle contract.
+///
+/// @param[in] GuestHandle  Integrator-specific guest identifier.
+/// @param[in] EptIndex     EPTP index for the target view.
+/// @param[in] Address      Guest physical page address (page aligned).
+/// @param[in] Access       Access class mask (combination of #IG_EPT_HOOK_TYPE values).
+/// @param[in] Family       Hook family identifier (0 if unknown).
+/// @param[in] Mode         Lifecycle mode used during registration.
+///
+/// @returns #INT_STATUS_SUCCESS if unregister is accepted.
+/// @returns #INT_STATUS_NOT_SUPPORTED if backend does not support this contract path.
+/// @returns #INT_STATUS_OPERATION_NOT_IMPLEMENTED if API is not implemented by integrator.
+///
+typedef INTSTATUS
+(*PFUNC_IntEptOptUnregisterHookPage)(
+    _In_ void *GuestHandle,
+    _In_ DWORD EptIndex,
+    _In_ QWORD Address,
+    _In_ IG_EPT_ACCESS Access,
+    _In_ DWORD Family,
+    _In_ DWORD Mode
+    );
+
+///
 /// @brief  Returns the SPP protection rights for a guest physical address. This API is optional.
 ///
 /// @param[in]  GuestHandle     Integrator-specific guest identifier.
@@ -2085,9 +2162,9 @@ typedef INTSTATUS
 ///
 typedef struct _GLUE_IFACE
 {
-    /// The version of the interface. Must match #GLUE_IFACE_VERSION_1.
+    /// The version of the interface. Must match #GLUE_IFACE_VERSION_LATEST.
     DWORD                                       Version;
-    /// The size of the interface.Must match #GLUE_IFACE_VERSION_1_SIZE.
+    /// The size of the interface. Must match #GLUE_IFACE_VERSION_LATEST_SIZE.
     DWORD                                       Size;
     QWORD                                       Reserved;
 
@@ -2105,6 +2182,9 @@ typedef struct _GLUE_IFACE
 
     PFUNC_IntGetEPTPageProtection               GetEPTPageProtection;
     PFUNC_IntSetEPTPageProtection               SetEPTPageProtection;
+    PFUNC_IntEptOptRequestOpen                  EptOptRequestOpen;
+    PFUNC_IntEptOptRegisterHookPage             EptOptRegisterHookPage;
+    PFUNC_IntEptOptUnregisterHookPage           EptOptUnregisterHookPage;
     PFUNC_IntGetSPPPageProtection               GetSPPPageProtection;
     PFUNC_IntSetSPPPageProtection               SetSPPPageProtection;
     PFUNC_IntRegisterEPTHandler                 RegisterEPTHandler;
@@ -2232,8 +2312,14 @@ typedef struct _GLUE_IFACE
 #define GLUE_IFACE_VERSION_1            0x00010111
 #define GLUE_IFACE_VERSION_1_SIZE       sizeof(GLUE_IFACE)
 
-#define GLUE_IFACE_VERSION_LATEST       GLUE_IFACE_VERSION_1
-#define GLUE_IFACE_VERSION_LATEST_SIZE  GLUE_IFACE_VERSION_1_SIZE
+#define GLUE_IFACE_VERSION_2            0x00010112
+#define GLUE_IFACE_VERSION_2_SIZE       sizeof(GLUE_IFACE)
+
+#define GLUE_IFACE_VERSION_3            0x00010113
+#define GLUE_IFACE_VERSION_3_SIZE       sizeof(GLUE_IFACE)
+
+#define GLUE_IFACE_VERSION_LATEST       GLUE_IFACE_VERSION_3
+#define GLUE_IFACE_VERSION_LATEST_SIZE  GLUE_IFACE_VERSION_3_SIZE
 
 
 //

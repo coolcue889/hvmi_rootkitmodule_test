@@ -90,6 +90,7 @@ void HvmiSettings::copyFrom( const HvmiSettings &other )
 	internalFeedback_        = other.internalFeedback_;
 	useAltp2m_               = other.useAltp2m_;
 	disableQueryHeap_        = other.disableQueryHeap_;
+	eptOpt_                  = other.eptOpt_;
 }
 
 void HvmiSettings::reset()
@@ -97,6 +98,7 @@ void HvmiSettings::reset()
 	enabled_         = true;
 	primaryAction_   = HvmiEventHandler::ACT_ALLOW;
 	actionTaken_     = PA_LOG;
+	introspectionOptions_ = DEFAULT_OPTIONS;
 	pageCacheLimit_  = 0;
 	hash_            = 0;
 	hashInitialized_ = false;
@@ -120,6 +122,7 @@ void HvmiSettings::reset()
 	internalFeedback_        = false;
 	useAltp2m_               = true;
 	disableQueryHeap_        = false;
+	eptOpt_                  = EptOptConfig{};
 }
 
 bool HvmiSettings::loadDaemonSettings( void )
@@ -290,6 +293,127 @@ bool HvmiSettings::parsePolicyJson( const std::string &contents )
 	Json::Value kmSettings = introSettings["kernelSpaceMemoryIntrospection"];
 	Json::Value umSettings = introSettings["userSpaceMemoryIntrospection"];
 	Json::Value exclusions = introSettings["exceptions"];
+	Json::Value eptOpt     = introSettings["eptOpt"];
+
+	if ( !!eptOpt ) {
+		if ( !!eptOpt["telemetry"] )
+			eptOpt_.telemetry = eptOpt["telemetry"].asBool();
+		if ( !!eptOpt["enable"] )
+			eptOpt_.enable = eptOpt["enable"].asBool();
+		if ( !!eptOpt["dump"] )
+			eptOpt_.dump = eptOpt["dump"].asBool();
+
+		if ( !!eptOpt["openWindowMs"] )
+			eptOpt_.openWindowMs = eptOpt["openWindowMs"].asUInt();
+		if ( !!eptOpt["cooldownMs"] )
+			eptOpt_.cooldownMs = eptOpt["cooldownMs"].asUInt();
+
+		if ( !!eptOpt["hotGfnThreshold"] )
+			eptOpt_.hotGfnThreshold = eptOpt["hotGfnThreshold"].asUInt();
+		if ( !!eptOpt["hotGfnEmergency"] )
+			eptOpt_.hotGfnEmergency = eptOpt["hotGfnEmergency"].asUInt();
+
+		if ( !!eptOpt["budgetMsPerTick"] )
+			eptOpt_.budgetMsPerTick = eptOpt["budgetMsPerTick"].asUInt();
+		if ( !!eptOpt["maxItemsPerTick"] )
+			eptOpt_.maxItemsPerTick = eptOpt["maxItemsPerTick"].asUInt();
+
+		if ( !!eptOpt["topK"] )
+			eptOpt_.topK = eptOpt["topK"].asUInt();
+		if ( !!eptOpt["maxPages"] )
+			eptOpt_.maxPages = eptOpt["maxPages"].asUInt();
+		if ( !!eptOpt["slidingWindowMs"] )
+			eptOpt_.slidingWindowMs = eptOpt["slidingWindowMs"].asUInt();
+		if ( !!eptOpt["hotExecWindowMs"] )
+			eptOpt_.hotExecWindowMs = eptOpt["hotExecWindowMs"].asUInt();
+		if ( !!eptOpt["hotWriteWindowMs"] )
+			eptOpt_.hotWriteWindowMs = eptOpt["hotWriteWindowMs"].asUInt();
+		if ( !!eptOpt["hotReadWindowMs"] )
+			eptOpt_.hotReadWindowMs = eptOpt["hotReadWindowMs"].asUInt();
+
+		if ( !!eptOpt["autoOpenExec"] )
+			eptOpt_.autoOpenExec = eptOpt["autoOpenExec"].asBool();
+		if ( !!eptOpt["autoOpenWrite"] )
+			eptOpt_.autoOpenWrite = eptOpt["autoOpenWrite"].asBool();
+		if ( !!eptOpt["autoOpenRead"] )
+			eptOpt_.autoOpenRead = eptOpt["autoOpenRead"].asBool();
+
+		if ( !!eptOpt["deferredVerifyEnable"] )
+			eptOpt_.deferredVerifyEnable = eptOpt["deferredVerifyEnable"].asBool();
+		if ( !!eptOpt["deferredVerifyMinIntervalMs"] )
+			eptOpt_.deferredVerifyMinIntervalMs = eptOpt["deferredVerifyMinIntervalMs"].asUInt();
+		if ( !!eptOpt["deferredVerifyCommand"] )
+			eptOpt_.deferredVerifyCommand = eptOpt["deferredVerifyCommand"].asString();
+		if ( !!eptOpt["deferredVerifyCommandRead"] )
+			eptOpt_.deferredVerifyCommandRead = eptOpt["deferredVerifyCommandRead"].asString();
+		if ( !!eptOpt["deferredVerifyCommandWrite"] )
+			eptOpt_.deferredVerifyCommandWrite = eptOpt["deferredVerifyCommandWrite"].asString();
+		if ( !!eptOpt["deferredVerifyCommandExec"] )
+			eptOpt_.deferredVerifyCommandExec = eptOpt["deferredVerifyCommandExec"].asString();
+		if ( !!eptOpt["deferredVerifyCommandUnknown"] )
+			eptOpt_.deferredVerifyCommandUnknown = eptOpt["deferredVerifyCommandUnknown"].asString();
+		if ( !!eptOpt["deferredVerifyCommandHotRead"] )
+			eptOpt_.deferredVerifyCommandHotRead = eptOpt["deferredVerifyCommandHotRead"].asString();
+		if ( !!eptOpt["deferredVerifyCommandHotWrite"] )
+			eptOpt_.deferredVerifyCommandHotWrite = eptOpt["deferredVerifyCommandHotWrite"].asString();
+		if ( !!eptOpt["deferredVerifyCommandHotExec"] )
+			eptOpt_.deferredVerifyCommandHotExec = eptOpt["deferredVerifyCommandHotExec"].asString();
+		if ( !!eptOpt["deferredVerifyModeDefault"] )
+			eptOpt_.deferredVerifyModeDefault = eptOpt["deferredVerifyModeDefault"].asString();
+		if ( !!eptOpt["deferredVerifyModeUnknown"] )
+			eptOpt_.deferredVerifyModeUnknown = eptOpt["deferredVerifyModeUnknown"].asString();
+		if ( !!eptOpt["deferredVerifyModeHotRead"] )
+			eptOpt_.deferredVerifyModeHotRead = eptOpt["deferredVerifyModeHotRead"].asString();
+		if ( !!eptOpt["deferredVerifyModeHotWrite"] )
+			eptOpt_.deferredVerifyModeHotWrite = eptOpt["deferredVerifyModeHotWrite"].asString();
+		if ( !!eptOpt["deferredVerifyModeHotExec"] )
+			eptOpt_.deferredVerifyModeHotExec = eptOpt["deferredVerifyModeHotExec"].asString();
+		if ( !!eptOpt["deferredVerifyOnRead"] )
+			eptOpt_.deferredVerifyOnRead = eptOpt["deferredVerifyOnRead"].asBool();
+		if ( !!eptOpt["deferredVerifyOnWrite"] )
+			eptOpt_.deferredVerifyOnWrite = eptOpt["deferredVerifyOnWrite"].asBool();
+		if ( !!eptOpt["deferredVerifyOnExec"] )
+			eptOpt_.deferredVerifyOnExec = eptOpt["deferredVerifyOnExec"].asBool();
+		if ( !!eptOpt["deferredVerifyRunCrossView"] )
+			eptOpt_.deferredVerifyRunCrossView = eptOpt["deferredVerifyRunCrossView"].asBool();
+		if ( !!eptOpt["deferredVerifyCrossViewOnRead"] )
+			eptOpt_.deferredVerifyCrossViewOnRead = eptOpt["deferredVerifyCrossViewOnRead"].asBool();
+		if ( !!eptOpt["deferredVerifyCrossViewOnWrite"] )
+			eptOpt_.deferredVerifyCrossViewOnWrite = eptOpt["deferredVerifyCrossViewOnWrite"].asBool();
+		if ( !!eptOpt["deferredVerifyCrossViewOnExec"] )
+			eptOpt_.deferredVerifyCrossViewOnExec = eptOpt["deferredVerifyCrossViewOnExec"].asBool();
+		if ( !!eptOpt["deferredVerifyCrossViewCommand"] )
+			eptOpt_.deferredVerifyCrossViewCommand = eptOpt["deferredVerifyCrossViewCommand"].asString();
+		if ( !!eptOpt["deferredVerifyCrossViewCommandUnknown"] )
+			eptOpt_.deferredVerifyCrossViewCommandUnknown = eptOpt["deferredVerifyCrossViewCommandUnknown"].asString();
+		if ( !!eptOpt["deferredVerifyCrossViewCommandHotRead"] )
+			eptOpt_.deferredVerifyCrossViewCommandHotRead = eptOpt["deferredVerifyCrossViewCommandHotRead"].asString();
+		if ( !!eptOpt["deferredVerifyCrossViewCommandHotWrite"] )
+			eptOpt_.deferredVerifyCrossViewCommandHotWrite = eptOpt["deferredVerifyCrossViewCommandHotWrite"].asString();
+		if ( !!eptOpt["deferredVerifyCrossViewCommandHotExec"] )
+			eptOpt_.deferredVerifyCrossViewCommandHotExec = eptOpt["deferredVerifyCrossViewCommandHotExec"].asString();
+		if ( !!eptOpt["deferredVerifyFamilies"] && eptOpt["deferredVerifyFamilies"].isArray() ) {
+			eptOpt_.deferredVerifyFamilies.clear();
+			for ( const auto &entry : eptOpt["deferredVerifyFamilies"] ) {
+				if ( !entry.isObject() || !entry.isMember( "id" ) || !entry["id"].isUInt() )
+					continue;
+
+				HvmiSettings::EptOptConfig::DeferredVerifyFamilyPolicy family{};
+				family.id = entry["id"].asUInt();
+
+				if ( entry.isMember( "mode" ) && entry["mode"].isString() )
+					family.mode = entry["mode"].asString();
+				if ( entry.isMember( "command" ) && entry["command"].isString() )
+					family.command = entry["command"].asString();
+				if ( entry.isMember( "crossViewCommand" ) && entry["crossViewCommand"].isString() )
+					family.crossViewCommand = entry["crossViewCommand"].asString();
+				if ( entry.isMember( "lifecycleCommand" ) && entry["lifecycleCommand"].isString() )
+					family.lifecycleCommand = entry["lifecycleCommand"].asString();
+
+				eptOpt_.deferredVerifyFamilies.push_back( family );
+			}
+		}
+	}
 
 	enabled_   = false;
 	kmEnabled_ = false;
@@ -360,13 +484,29 @@ bool HvmiSettings::parsePolicyJson( const std::string &contents )
 					introspectionOptions_ &= ~INTRO_OPT_EVENT_OS_CRASH;
 			}
 
-			if ( !!monOpt["driverEvents"] ) {
-				if ( monOpt["driverEvents"].asBool() )
-					introspectionOptions_ |= INTRO_OPT_EVENT_MODULES;
-				else
-					introspectionOptions_ &= ~INTRO_OPT_EVENT_MODULES;
-			}
+		if ( !!monOpt["driverEvents"] ) {
+			if ( monOpt["driverEvents"].asBool() )
+				introspectionOptions_ |= INTRO_OPT_EVENT_MODULES;
+			else
+				introspectionOptions_ &= ~INTRO_OPT_EVENT_MODULES;
 		}
+
+		// Optional: process events (Linux fork/exec/exit detours). Disabled by default unless explicitly enabled.
+		if ( !!monOpt["processEvents"] ) {
+			if ( monOpt["processEvents"].asBool() )
+				introspectionOptions_ |= INTRO_OPT_EVENT_PROCESSES;
+			else
+				introspectionOptions_ &= ~INTRO_OPT_EVENT_PROCESSES;
+		}
+
+		// Optional: Linux rootkit behavior events (kprobe/ftrace/text_poke/kallsyms/etc). Disabled by default.
+		if ( !!monOpt["rootkitEvents"] ) {
+			if ( monOpt["rootkitEvents"].asBool() )
+				introspectionOptions_ |= INTRO_OPT_EVENT_ROOTKIT;
+			else
+				introspectionOptions_ &= ~INTRO_OPT_EVENT_ROOTKIT;
+		}
+	}
 
 		Json::Value actions   = kmSettings["actions"];
 		std::string strAction = "log";
@@ -531,8 +671,13 @@ bool HvmiSettings::parsePolicyJson( const std::string &contents )
 		}
 	}
 
-	if ( enabled_ )
+	// Agent injection is only required for user-space introspection (protected processes).
+	// Keeping it enabled for kernel-only monitoring increases guest-side invasiveness and may
+	// destabilize Linux guests (for example, when only rootkit/kernel features are desired).
+	if ( umEnabled_ )
 		introspectionOptions_ |= INTRO_OPT_ENABLE_MANUAL_AGENT_INJ;
+	else
+		introspectionOptions_ &= ~INTRO_OPT_ENABLE_MANUAL_AGENT_INJ;
 
 	return true;
 }
@@ -626,6 +771,10 @@ std::string HvmiSettings::toJson() const
 	    !!( introspectionOptions_ & INTRO_OPT_EVENT_OS_CRASH );
 	introSettings["kernelSpaceMemoryIntrospection"]["monitoringOptions"]["driverEvents"] =
 	    !!( introspectionOptions_ & INTRO_OPT_EVENT_MODULES );
+	introSettings["kernelSpaceMemoryIntrospection"]["monitoringOptions"]["processEvents"] =
+	    !!( introspectionOptions_ & INTRO_OPT_EVENT_PROCESSES );
+	introSettings["kernelSpaceMemoryIntrospection"]["monitoringOptions"]["rootkitEvents"] =
+	    !!( introspectionOptions_ & INTRO_OPT_EVENT_ROOTKIT );
 
 	introSettings["kernelSpaceMemoryIntrospection"]["actions"]["primaryAction"] = actionTaken_;
 

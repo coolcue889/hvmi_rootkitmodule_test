@@ -5,6 +5,7 @@
 #include "debugger.h"
 #include "codeblocks.h"
 #include "decoder.h"
+#include "introcrt.h"
 #include "deployer.h"
 #include "gpacache.h"
 #include "hook.h"
@@ -131,9 +132,14 @@ DbgLixRkBaselineEnumDiffCallback(
         break;
     }
 
-    LOG("[LIX-RK-BL] id=%llu ts=%llu anchor=%s old=0x%016llx new=0x%016llx state=%s mod_hash=0x%08x mod_id=%llu\n",
+    LOG("[LIX-RK-BL] id=%llu ts=%llu cpu=%u rip=0x%016llx cr3=0x%016llx ctx=0x%08x anchor=%s "
+        "old=0x%016llx new=0x%016llx state=%s mod_hash=0x%08x mod_id=%llu\n",
         Diff->Id,
         Diff->Timestamp,
+        Diff->Cpu,
+        Diff->Rip,
+        Diff->Cr3,
+        Diff->CtxDigest,
         Diff->AnchorName,
         Diff->OldValue,
         Diff->NewValue,
@@ -592,6 +598,7 @@ DbgLixRkParseTrustEvent(
     if (0 == strcmp(Str, "inline_hook")) { *OutEvent = lixRkTrustEventInlineHook; return TRUE; }
     if (0 == strcmp(Str, "nf_hook")) { *OutEvent = lixRkTrustEventNfHook; return TRUE; }
     if (0 == strcmp(Str, "trace_patch")) { *OutEvent = lixRkTrustEventTracePatch; return TRUE; }
+    if (0 == strcmp(Str, "trace_reg")) { *OutEvent = lixRkTrustEventTraceReg; return TRUE; }
     if (0 == strcmp(Str, "bpf")) { *OutEvent = lixRkTrustEventBpfSyscall; return TRUE; }
 
     return FALSE;
@@ -606,7 +613,7 @@ DbgLixRkTrustUpdate(
     if (Argc < 3 || NULL == Argv[1] || NULL == Argv[2])
     {
         LOG("Usage: !rk_trust_update <modifier_id_dec_or_hex> <event> [weight]\n");
-        LOG("  event: anchor_tamper|hidden_object|ghost_code|cred_share|cred_esc|sym_enum|inline_hook|nf_hook|trace_patch|bpf\n");
+        LOG("  event: anchor_tamper|hidden_object|ghost_code|cred_share|cred_esc|sym_enum|inline_hook|nf_hook|trace_patch|trace_reg|bpf\n");
         return;
     }
 
@@ -721,6 +728,130 @@ DbgLixRkTrustDump(
 }
 
 static void
+DbgLixRkTrustCfg(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    LIX_RK_TRUST_CONFIG cfg;
+    IntLixRkTrustGetConfig(&cfg);
+
+    if (Argc <= 1)
+    {
+        LOG("{\"trust_config\":{"
+            "\"window_sec\":%u,"
+            "\"down_high\":%u,"
+            "\"up_sec\":%u,"
+            "\"pending_max\":%u,"
+            "\"pending_dup\":%u,"
+            "\"symenum_high_step\":%u,"
+            "\"auto_upgrade_benign\":%u"
+            "}}\n",
+            cfg.WindowSec,
+            cfg.DownHigh,
+            cfg.UpSec,
+            cfg.PendingMax,
+            cfg.PendingDup,
+            cfg.SymEnumHighStep,
+            cfg.AutoUpgradeBenign ? 1u : 0u);
+        return;
+    }
+
+    BOOLEAN changed = FALSE;
+
+    for (DWORD i = 1; i < Argc; i++)
+    {
+        const char *kv = Argv[i];
+        if (NULL == kv) continue;
+
+        const char *eq = strchr(kv, '=');
+        if (NULL == eq || eq == kv || '\0' == *(eq + 1))
+        {
+            LOG("[LIX-RK-TRUST] Invalid arg '%s' (expected key=value)\n", kv);
+            continue;
+        }
+
+        char key[64] = {0};
+        size_t klen = (size_t)(eq - kv);
+        if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+        memcpy(key, kv, klen);
+        key[klen] = '\0';
+
+        const char *val = eq + 1;
+        char *endp = NULL;
+        unsigned long long ull = strtoull(val, &endp, 0);
+        if (NULL == endp || *endp != '\0')
+        {
+            LOG("[LIX-RK-TRUST] Invalid value for '%s': '%s' (expected integer)\n", key, val);
+            continue;
+        }
+
+        const unsigned int v = (unsigned int)ull;
+
+        if (0 == strcmp(key, "window_sec"))
+        {
+            cfg.WindowSec = v;
+        }
+        else if (0 == strcmp(key, "down_high"))
+        {
+            cfg.DownHigh = v;
+        }
+        else if (0 == strcmp(key, "up_sec"))
+        {
+            cfg.UpSec = v;
+        }
+        else if (0 == strcmp(key, "pending_max"))
+        {
+            cfg.PendingMax = v;
+        }
+        else if (0 == strcmp(key, "pending_dup"))
+        {
+            cfg.PendingDup = v;
+        }
+        else if (0 == strcmp(key, "symenum_high_step"))
+        {
+            cfg.SymEnumHighStep = v;
+        }
+        else if (0 == strcmp(key, "auto_upgrade_benign"))
+        {
+            cfg.AutoUpgradeBenign = (0 != v);
+        }
+        else
+        {
+            LOG("[LIX-RK-TRUST] Unknown key: '%s'\n", key);
+            continue;
+        }
+
+        changed = TRUE;
+    }
+
+    if (changed)
+    {
+        IntLixRkTrustSetConfig(&cfg);
+        LOG("[LIX-RK-TRUST] Updated trust_config (run !rk_bl_save to persist).\n");
+    }
+
+    // Always dump current config after updates.
+    IntLixRkTrustGetConfig(&cfg);
+    LOG("{\"trust_config\":{"
+        "\"window_sec\":%u,"
+        "\"down_high\":%u,"
+        "\"up_sec\":%u,"
+        "\"pending_max\":%u,"
+        "\"pending_dup\":%u,"
+        "\"symenum_high_step\":%u,"
+        "\"auto_upgrade_benign\":%u"
+        "}}\n",
+        cfg.WindowSec,
+        cfg.DownHigh,
+        cfg.UpSec,
+        cfg.PendingMax,
+        cfg.PendingDup,
+        cfg.SymEnumHighStep,
+        cfg.AutoUpgradeBenign ? 1u : 0u);
+}
+
+static void
 DbgLixRkBaselineSave(
     _In_ DWORD Argc,
     _In_ const char *Argv[]
@@ -823,6 +954,55 @@ DbgLixRkBaselineRunCheck(
 }
 
 static void
+DbgLixRkBaselineRunCheckCtx(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    char *endp = NULL;
+    INTRO_CPUCTX cpuCtx;
+
+    if (Argc < 4 || NULL == Argv[1] || NULL == Argv[2] || NULL == Argv[3])
+    {
+        LOG("Usage: !rk_bl_check_ctx <cpu> <rip> <cr3>\n");
+        return;
+    }
+
+    memzero(&cpuCtx, sizeof(cpuCtx));
+    cpuCtx.Valid = TRUE;
+    cpuCtx.Cpu = (DWORD)strtoul(Argv[1], &endp, 0);
+    if (endp == Argv[1])
+    {
+        LOG("[LIX-RK-BL] invalid cpu value '%s'\n", Argv[1]);
+        return;
+    }
+
+    cpuCtx.Rip = strtoull(Argv[2], &endp, 0);
+    if (endp == Argv[2])
+    {
+        LOG("[LIX-RK-BL] invalid rip value '%s'\n", Argv[2]);
+        return;
+    }
+
+    cpuCtx.Cr3 = strtoull(Argv[3], &endp, 0);
+    if (endp == Argv[3])
+    {
+        LOG("[LIX-RK-BL] invalid cr3 value '%s'\n", Argv[3]);
+        return;
+    }
+
+    INTSTATUS status = IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourcePeriodic, NULL, &cpuCtx);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] IntLixRkBaselineCheckAnchorsSource(periodic, ctx) failed: 0x%08x\n", status);
+    }
+    else
+    {
+        LOG("[LIX-RK-BL] Baseline check completed with deferred-verify CPU context.\n");
+    }
+}
+
+static void
 DbgLixRkBaselineCaptureT0(
     void
     )
@@ -857,6 +1037,77 @@ DbgLixRkBaselineEnableAnchors(
 }
 
 static void
+DbgLixRkBaselineEnableAnchorMonitor(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 2 || NULL == Argv[1] || '\0' == Argv[1][0])
+    {
+        LOG("Usage: !rk_bl_anchor_monitor_enable <anchor_name>\n");
+        return;
+    }
+
+    const INTSTATUS status = IntLixRkBaselineSetAnchorMonitorEnabled(Argv[1], TRUE);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] failed to enable anchor monitor '%s': 0x%08x\n", Argv[1], status);
+    }
+}
+
+static void
+DbgLixRkBaselineDisableAnchorMonitor(
+    _In_ DWORD Argc,
+    _In_ const char *Argv[]
+    )
+{
+    if (Argc < 2 || NULL == Argv[1] || '\0' == Argv[1][0])
+    {
+        LOG("Usage: !rk_bl_anchor_monitor_disable <anchor_name>\n");
+        return;
+    }
+
+    const INTSTATUS status = IntLixRkBaselineSetAnchorMonitorEnabled(Argv[1], FALSE);
+    if (!INT_SUCCESS(status))
+    {
+        LOG("[LIX-RK-BL] failed to disable anchor monitor '%s': 0x%08x\n", Argv[1], status);
+    }
+}
+
+static void
+DbgLixRkBaselineListAnchorMonitors(
+    void
+    )
+{
+    static const char *kAnchors[] =
+    {
+        "sys_call_table_hash",
+        "idt_int80",
+        "idt_page_fault",
+        "idt_table_hash",
+        "gdt_kernel_cs",
+        "lsm_hook_heads_hash",
+        "nf_hooks_needed_hash",
+        "init_cred_hash",
+        "proc_modules_fops_hash",
+        "proc_root_fops_hash",
+        "ext4_dir_fops_hash",
+        "proc_net_tcp4_seq_ops_hash",
+        "proc_net_tcp6_seq_ops_hash",
+        "proc_net_udp_seq_ops_hash",
+        "proc_net_udp6_seq_ops_hash",
+    };
+
+    LOG("[LIX-RK-BL] anchor monitor status:\n");
+    for (DWORD i = 0; i < ARRAYSIZE(kAnchors); i++)
+    {
+        LOG("  - %s: %s\n",
+            kAnchors[i],
+            IntLixRkBaselineIsAnchorMonitorEnabled(kAnchors[i]) ? "ENABLED" : "DISABLED");
+    }
+}
+
+static void
 DbgLixRkRunCrossView(
     void
     )
@@ -868,10 +1119,10 @@ DbgLixRkRunCrossView(
     }
 
     // Force running CV scans ASAP and run one periodic tick immediately.
-    IntLixRootkitRequestProcessCrossView();
-    IntLixRootkitRequestSocketCrossView();
-    IntLixRootkitRequestModuleCrossView();
-    IntLixRootkitRequestKernelGhostCrossView();
+    IntLixRootkitRequestProcessCrossView(0);
+    IntLixRootkitRequestSocketCrossView(0);
+    IntLixRootkitRequestModuleCrossView(0);
+    IntLixRootkitRequestKernelGhostCrossView(0);
     IntLixRootkitPeriodicCheck();
 
     LOG("[LIX-RK] requested one periodic rootkit scan tick (cross-view).\n");
@@ -971,6 +1222,24 @@ DbgLixRkCrossViewDisable(
 {
     IntLixRootkitSetViewsEnabled(FALSE);
     LOG("[LIX-RK] cross-view periodic scans DISABLED.\n");
+}
+
+static void
+DbgLixRkCv7Enable(
+    void
+    )
+{
+    IntLixRootkitSetSocketCvEnabled(TRUE);
+    LOG("[LIX-RK] CV-7 socket cross-view ENABLED.\n");
+}
+
+static void
+DbgLixRkCv7Disable(
+    void
+    )
+{
+    IntLixRootkitSetSocketCvEnabled(FALSE);
+    LOG("[LIX-RK] CV-7 socket cross-view DISABLED.\n");
 }
 
 static void
@@ -1120,8 +1389,9 @@ DbgLixRkProfileStatus(
     default:                     pname = "normal"; break;
     }
 
+    const BOOLEAN cv7Enabled = IntLixRootkitIsSocketCvEnabled();
     LOG("[LIX-RK] profile: %s (auto=%u) anchor=%u crossview=%u "
-        "cv_proc=%u cv_procfs=%u cv_sock=%u cv_mod=%u cv_lsm=%u cv_ghost=%u ghost_en=%u inline_exec=%u\n",
+        "cv_proc=%u cv_procfs=%u cv_sock=%u cv7_en=%u cv_mod=%u cv_lsm=%u cv_ghost=%u ghost_en=%u inline_exec=%u\n",
         pname,
         st.AutoEnabled ? 1u : 0u,
         st.AnchorCheckIntervalSec,
@@ -1129,6 +1399,7 @@ DbgLixRkProfileStatus(
         st.CvProcIntervalSec,
         st.CvProcfsIntervalSec,
         st.CvSocketIntervalSec,
+        cv7Enabled ? 1u : 0u,
         st.CvModuleIntervalSec,
         st.CvLsmIntervalSec,
         st.CvGhostIntervalSec,
@@ -3942,13 +4213,19 @@ static DEBUGGER_COMMAND gDbgCommands[] =
     {
         .Command = "!rk_trust_update",
         .Help = "update Linux modifier trust stats: !rk_trust_update <modifier_id> <event> [weight]",
-        .Parameters = "modifier_id: uint64; event: anchor_tamper|hidden_object|ghost_code|cred_share|cred_esc|sym_enum|inline_hook|nf_hook|trace_patch|bpf; [weight: uint32]",
+        .Parameters = "modifier_id: uint64; event: anchor_tamper|hidden_object|ghost_code|cred_share|cred_esc|sym_enum|inline_hook|nf_hook|trace_patch|trace_reg|bpf; [weight: uint32]",
         .FunctionArgs = DbgLixRkTrustUpdate,
     },
     {
         .Command = "!rk_trust_dump",
         .Help = "dump Linux modifier trust states/stats (JSON)",
         .FunctionNoArgs = DbgLixRkTrustDump,
+    },
+    {
+        .Command = "!rk_trust_cfg",
+        .Help = "get/set Linux trust config: !rk_trust_cfg [window_sec=N] [down_high=N] [up_sec=N] [pending_max=N] [pending_dup=N] [symenum_high_step=N] [auto_upgrade_benign=0|1]",
+        .Parameters = "[key=value]...",
+        .FunctionArgs = DbgLixRkTrustCfg,
     },
     {
         .Command = "!rk_bl_rollback",
@@ -3960,6 +4237,12 @@ static DEBUGGER_COMMAND gDbgCommands[] =
         .Command = "!rk_bl_check",
         .Help = "run a Linux rootkit baseline integrity check immediately",
         .FunctionNoArgs = DbgLixRkBaselineRunCheck,
+    },
+    {
+        .Command = "!rk_bl_check_ctx",
+        .Help = "run a Linux rootkit baseline integrity check with deferred-verify CPU context: !rk_bl_check_ctx <cpu> <rip> <cr3>",
+        .Parameters = "cpu: uint32; rip: uint64; cr3: uint64",
+        .FunctionArgs = DbgLixRkBaselineRunCheckCtx,
     },
     {
         .Command = "!rk_bl_capture_t0",
@@ -4006,9 +4289,36 @@ static DEBUGGER_COMMAND gDbgCommands[] =
         .FunctionNoArgs = DbgLixRkBaselineEnableAnchors,
     },
     {
+        .Command = "!rk_bl_anchor_monitor_enable",
+        .Help = "enable event-driven EPT write monitor for one static anchor",
+        .Parameters = "anchor_name: string",
+        .FunctionArgs = DbgLixRkBaselineEnableAnchorMonitor,
+    },
+    {
+        .Command = "!rk_bl_anchor_monitor_disable",
+        .Help = "disable event-driven EPT write monitor for one static anchor",
+        .Parameters = "anchor_name: string",
+        .FunctionArgs = DbgLixRkBaselineDisableAnchorMonitor,
+    },
+    {
+        .Command = "!rk_bl_anchor_monitor_list",
+        .Help = "list event-driven monitor state for static anchors",
+        .FunctionNoArgs = DbgLixRkBaselineListAnchorMonitors,
+    },
+    {
         .Command = "!rk_cv_run",
         .Help = "force one Linux rootkit cross-view periodic scan tick (CV-1/3/7/etc)",
         .FunctionNoArgs = DbgLixRkRunCrossView,
+    },
+    {
+        .Command = "!rk_cv7_enable",
+        .Help = "enable Linux CV-7 socket cross-view scan (may be unstable on some guests)",
+        .FunctionNoArgs = DbgLixRkCv7Enable,
+    },
+    {
+        .Command = "!rk_cv7_disable",
+        .Help = "disable Linux CV-7 socket cross-view scan (recommended if it floods logs/crashes guests)",
+        .FunctionNoArgs = DbgLixRkCv7Disable,
     },
     {
         .Command = "!rk_cv_sock_poc",
@@ -4037,7 +4347,7 @@ static DEBUGGER_COMMAND gDbgCommands[] =
     },
     {
         .Command = "!rk_detour_wp_enable",
-        .Help = "enable Linux detour prologue write protection (default=disabled for testing)",
+        .Help = "enable Linux detour prologue write protection (default=disabled)",
         .FunctionNoArgs = DbgLixDetourWpEnable,
     },
     {

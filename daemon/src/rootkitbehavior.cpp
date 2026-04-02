@@ -17,6 +17,7 @@
 #include <experimental/filesystem>
 #include <fstream>
 #include <iomanip>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -701,6 +702,39 @@ public:
         RuleLevel cfg;
     };
 
+    bool getFixedSeverityForLevel(const std::string &ruleId, PolicyLevel level, int &outSeverityFixed) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        auto it = rules_.find(ruleId);
+        if (it == rules_.end())
+        {
+            return false;
+        }
+
+        const Rule &rule = it->second;
+        const RuleLevel *cfg = nullptr;
+        switch (level)
+        {
+        case PolicyLevel::Low:    cfg = &rule.low; break;
+        case PolicyLevel::Normal: cfg = &rule.normal; break;
+        case PolicyLevel::High:   cfg = &rule.high; break;
+        default:                  cfg = &rule.normal; break;
+        }
+
+        if (nullptr == cfg || cfg->severityMode != SeverityMode::Fixed)
+        {
+            return false;
+        }
+
+        outSeverityFixed = std::max(0, cfg->severityFixed);
+        if (outSeverityFixed > 100)
+        {
+            outSeverityFixed = 100;
+        }
+        return true;
+    }
+
     Decision decide(const std::string &ruleId,
                     const std::string &moduleName,
                     const std::string &imageName,
@@ -968,9 +1002,17 @@ static Subject extractSubject(const EVENT_ROOTKIT_VIOLATION &info)
     return s;
 }
 
+static bool hasUnifiedEvidenceV1(const EVENT_ROOTKIT_VIOLATION &info)
+{
+    // Allow forward-compatible minor bumps within the same major version.
+    return (info.Evidence.Version != 0) &&
+           ((info.Evidence.Version & 0xffff0000u) == (ROOTKIT_EVIDENCE_VERSION & 0xffff0000u));
+}
+
 static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTKIT_VIOLATION &info)
 {
     const std::string desc(info.Description);
+    const bool hasEvidence = hasUnifiedEvidenceV1(info);
 
     if (ruleId == "RK-ANCHOR" ||
         ruleId == "RK-ANCHOR-PERIODIC" ||
@@ -985,6 +1027,19 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
         if (anchor.empty())
         {
             anchor = "unknown";
+        }
+
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidAnchor))
+        {
+            const std::uint64_t gva = static_cast<std::uint64_t>(info.Evidence.Anchor.ObjectGva);
+
+            std::ostringstream oss;
+            oss << "anchor=" << anchor;
+            if (gva != 0)
+            {
+                oss << "|gva=" << qwordToHex(gva);
+            }
+            return oss.str();
         }
 
         std::ostringstream oss;
@@ -1015,7 +1070,11 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
     if (ruleId == "RK-PROC-HIDE" || ruleId == "RK-PROC-CV1-DESYNC")
     {
         const std::uint32_t pid = static_cast<std::uint32_t>(info.Victim.Process.Pid);
-        const std::uint64_t taskGva = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
+        std::uint64_t taskGva = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidCrossView) && info.Evidence.CrossView.ScopeObject)
+        {
+            taskGva = static_cast<std::uint64_t>(info.Evidence.CrossView.ScopeObject);
+        }
 
         std::ostringstream oss;
         oss << "pid=" << std::dec << pid;
@@ -1039,8 +1098,12 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
             }
         }
 
-        const std::uint64_t coreBase = static_cast<std::uint64_t>(info.ChangeSummary.NewValue);
+        std::uint64_t coreBase = static_cast<std::uint64_t>(info.ChangeSummary.NewValue);
         const std::uint64_t modGva = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidCrossView) && info.Evidence.CrossView.ScopeObject)
+        {
+            coreBase = static_cast<std::uint64_t>(info.Evidence.CrossView.ScopeObject);
+        }
 
         std::ostringstream oss;
         oss << "name=" << name;
@@ -1088,7 +1151,11 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
     if (ruleId == "RK-SOCK-CV7")
     {
         const std::uint64_t pid = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
-        const std::uint64_t sock = static_cast<std::uint64_t>(info.ChangeSummary.NewValue);
+        std::uint64_t sock = static_cast<std::uint64_t>(info.ChangeSummary.NewValue);
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidCrossView) && info.Evidence.CrossView.ScopeObject)
+        {
+            sock = static_cast<std::uint64_t>(info.Evidence.CrossView.ScopeObject);
+        }
 
         std::ostringstream oss;
         oss << "sock=" << qwordToHex(sock) << "|pid=" << std::dec << pid;
@@ -1097,10 +1164,15 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
 
     if (ruleId == "RK-CRED-SHARE")
     {
-        const std::uint64_t cred = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
+        std::uint64_t cred = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
         const std::uint64_t root = static_cast<std::uint64_t>(info.ChangeSummary.NewValue);
         std::uint32_t pid1 = 0;
         std::uint32_t pid2 = 0;
+
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidCrossView) && info.Evidence.CrossView.ScopeObject)
+        {
+            cred = static_cast<std::uint64_t>(info.Evidence.CrossView.ScopeObject);
+        }
 
         if (info.Victim.Type == introObjectTypeProcess && info.Victim.Process.Valid)
         {
@@ -1125,7 +1197,11 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
 
     if (ruleId == "RK-CRED-TEMPLATE-ABUSE")
     {
-        const std::uint64_t initCred = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
+        std::uint64_t initCred = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidCrossView) && info.Evidence.CrossView.ScopeObject)
+        {
+            initCred = static_cast<std::uint64_t>(info.Evidence.CrossView.ScopeObject);
+        }
         std::ostringstream oss;
         oss << "init_cred=" << qwordToHex(initCred);
         return oss.str();
@@ -1159,6 +1235,13 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
 
     if (ruleId == "RK-NF-REGISTER" || ruleId == "RK-NF-UNREGISTER")
     {
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidBehavior))
+        {
+            std::ostringstream oss;
+            oss << "ops=0x" << std::hex << static_cast<unsigned long long>(info.Evidence.Behavior.Arg1);
+            return oss.str();
+        }
+
         std::ostringstream oss;
         oss << "ops=0x" << std::hex << static_cast<unsigned long long>(info.ChangeSummary.NewValue);
         return oss.str();
@@ -1168,6 +1251,13 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
         ruleId == "RK-KPROBE-REGISTER" || ruleId == "RK-KPROBE-UNREGISTER" ||
         ruleId == "RK-KRETPROBE-REGISTER" || ruleId == "RK-KRETPROBE-UNREGISTER")
     {
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidBehavior))
+        {
+            std::ostringstream oss;
+            oss << "obj=0x" << std::hex << static_cast<unsigned long long>(info.Evidence.Behavior.Arg0);
+            return oss.str();
+        }
+
         std::ostringstream oss;
         oss << "obj=0x" << std::hex << static_cast<unsigned long long>(info.ChangeSummary.NewValue);
         return oss.str();
@@ -1185,6 +1275,13 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
             }
         }
 
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidBehavior))
+        {
+            std::ostringstream oss;
+            oss << "victim=" << victim << "|addr=" << qwordToHex(static_cast<std::uint64_t>(info.Evidence.Behavior.Arg0));
+            return oss.str();
+        }
+
         std::ostringstream oss;
         oss << "victim=" << victim << "|addr=0x" << std::hex
             << static_cast<unsigned long long>(info.ChangeSummary.NewValue);
@@ -1199,6 +1296,13 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
             anchor = "unknown";
         }
 
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidBehavior))
+        {
+            std::ostringstream oss;
+            oss << "anchor=" << anchor << "|tgt=" << qwordToHex(static_cast<std::uint64_t>(info.Evidence.Behavior.Arg1));
+            return oss.str();
+        }
+
         std::ostringstream oss;
         oss << "anchor=" << anchor << "|tgt=0x" << std::hex
             << static_cast<unsigned long long>(info.ChangeSummary.NewValue);
@@ -1207,11 +1311,44 @@ static std::string extractTargetKey(const std::string &ruleId, const EVENT_ROOTK
 
     if (ruleId == "RK-CRED-ESC")
     {
-        return "nonroot->root";
+        std::uint64_t oldPacked = static_cast<std::uint64_t>(info.ChangeSummary.OldValue);
+        std::uint64_t newPacked = static_cast<std::uint64_t>(info.ChangeSummary.NewValue);
+
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidBehavior))
+        {
+            oldPacked = static_cast<std::uint64_t>(info.Evidence.Behavior.Arg2);
+            newPacked = static_cast<std::uint64_t>(info.Evidence.Behavior.Arg3);
+        }
+
+        // Backward-compatible fallback: older builds stored old/new cred pointers in ChangeSummary.
+        const bool looksLikeKernelPtr =
+            ((oldPacked & 0xffff000000000000ull) == 0xffff000000000000ull) ||
+            ((newPacked & 0xffff000000000000ull) == 0xffff000000000000ull);
+        if (looksLikeKernelPtr)
+        {
+            return "nonroot->root";
+        }
+
+        const std::uint32_t oldUid  = static_cast<std::uint32_t>(oldPacked & 0xffffffffull);
+        const std::uint32_t oldEuid = static_cast<std::uint32_t>((oldPacked >> 32) & 0xffffffffull);
+        const std::uint32_t newUid  = static_cast<std::uint32_t>(newPacked & 0xffffffffull);
+        const std::uint32_t newEuid = static_cast<std::uint32_t>((newPacked >> 32) & 0xffffffffull);
+
+        std::ostringstream oss;
+        oss << "uid=" << std::dec << oldUid << "->" << std::dec << newUid
+            << "|euid=" << std::dec << oldEuid << "->" << std::dec << newEuid;
+        return oss.str();
     }
 
     if (ruleId == "RK-BPF-SYSCALL")
     {
+        if (hasEvidence && (info.Evidence.ValidFlags & rkEvidenceValidBehavior))
+        {
+            std::ostringstream oss;
+            oss << "cmd=" << std::dec << static_cast<unsigned long long>(info.Evidence.Behavior.Arg0);
+            return oss.str();
+        }
+
         std::ostringstream oss;
         oss << "cmd=" << std::dec << static_cast<unsigned long long>(info.ChangeSummary.NewValue);
         return oss.str();
@@ -1244,9 +1381,28 @@ static const char *trustUpdateEventForRuleId(const std::string &ruleId)
     if (ruleId == "RK-TRACE-PATCH") return "trace_patch";
     if (ruleId == "RK-FTRACE-REGISTER" || ruleId == "RK-FTRACE-UNREGISTER" ||
         ruleId == "RK-KPROBE-REGISTER" || ruleId == "RK-KPROBE-UNREGISTER" ||
-        ruleId == "RK-KRETPROBE-REGISTER" || ruleId == "RK-KRETPROBE-UNREGISTER") return "trace_patch";
+        ruleId == "RK-KRETPROBE-REGISTER" || ruleId == "RK-KRETPROBE-UNREGISTER") return "trace_reg";
     if (ruleId == "RK-BPF-SYSCALL") return "bpf";
     return nullptr;
+}
+
+static bool isTracingRuleId(const std::string &ruleId)
+{
+    return (ruleId == "RK-FTRACE-REGISTER" || ruleId == "RK-FTRACE-UNREGISTER" ||
+            ruleId == "RK-KPROBE-REGISTER" || ruleId == "RK-KPROBE-UNREGISTER" ||
+            ruleId == "RK-KRETPROBE-REGISTER" || ruleId == "RK-KRETPROBE-UNREGISTER");
+}
+
+static std::int64_t trustUpdateCooldownSec(const char *trustEvent)
+{
+    if (nullptr == trustEvent)
+    {
+        return 0;
+    }
+
+    // Default: avoid spamming introcore with repeated trust updates for high-impact categories.
+    // (trace_patch is soft in introcore trust logic, but still does not benefit from high-frequency updates.)
+    return 30;
 }
 
 struct AggEntry
@@ -1262,6 +1418,7 @@ struct AggEntry
 
     std::uint64_t modifierId = 0;
     std::uint32_t introModifierTrustRaw = 0;
+    bool trustUpdateSent = false;
 
     PolicyLevel level = PolicyLevel::Normal;
     RuleClass cls = RuleClass::Soft;
@@ -1275,6 +1432,12 @@ struct AggEntry
 
     std::uint32_t samplePid = 0;
     std::string sampleDesc;
+};
+
+struct AggState
+{
+    AggEntry entry;
+    std::list<std::string>::iterator lruIt;
 };
 
 static std::string jsonEscape(std::string s)
@@ -1306,6 +1469,43 @@ static std::string jsonEscape(std::string s)
 
 struct RootkitBehaviorBaseline::Impl
 {
+    struct TrustUpdateCooldownKey
+    {
+        std::uint64_t modifierId = 0;
+        std::string event;
+
+        bool operator==(const TrustUpdateCooldownKey &other) const noexcept
+        {
+            return modifierId == other.modifierId && event == other.event;
+        }
+    };
+
+    struct TrustUpdateCooldownKeyHash
+    {
+        std::size_t operator()(const TrustUpdateCooldownKey &k) const noexcept
+        {
+            const std::size_t h1 = std::hash<std::uint64_t>{}(k.modifierId);
+            const std::size_t h2 = std::hash<std::string>{}(k.event);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
+    struct SoftScoreState
+    {
+        int score = 0;
+        std::int64_t lastUpdateTs = 0; // last timestamp when decay was applied
+        std::int64_t lastEventTs = 0;  // last timestamp when score was increased
+    };
+
+    struct SoftScoreResult
+    {
+        bool enabled = false;
+        bool crossedSuspect = false;
+        int score = 0;
+        int threshold = 0;
+        int add = 0;
+    };
+
     Impl()
         : policy()
     {
@@ -1371,6 +1571,164 @@ struct RootkitBehaviorBaseline::Impl
             .count();
     }
 
+    SoftScoreResult updateSoftScore(std::uint64_t modifierId,
+                                   const TrustEffect &te,
+                                   std::int64_t nowTs)
+    {
+        SoftScoreResult out;
+
+        if (modifierId == 0)
+        {
+            return out;
+        }
+
+        // Soft-score is enabled only when the policy specifies a meaningful threshold.
+        if (te.suspectScore <= 0 || te.scoreAdd == 0)
+        {
+            return out;
+        }
+
+        out.enabled = true;
+        out.threshold = te.suspectScore;
+        out.add = te.scoreAdd;
+
+        {
+            std::lock_guard<std::mutex> lock(softScoreMutex);
+            SoftScoreState &st = softScores[modifierId];
+
+            // Optional: if the modifier stayed silent for long enough, reset its score.
+            if (te.recoverSec > 0 && st.lastEventTs != 0 && nowTs > st.lastEventTs &&
+                (nowTs - st.lastEventTs) >= te.recoverSec)
+            {
+                st.score = 0;
+                st.lastUpdateTs = nowTs;
+            }
+
+            // Optional: apply linear decay (1 point per decay_sec).
+            if (te.decaySec > 0)
+            {
+                if (st.lastUpdateTs == 0)
+                {
+                    st.lastUpdateTs = nowTs;
+                }
+                else if (nowTs > st.lastUpdateTs)
+                {
+                    const std::int64_t dt = nowTs - st.lastUpdateTs;
+                    const std::int64_t steps = dt / std::max(1, te.decaySec);
+                    if (steps > 0)
+                    {
+                        st.score = std::max(0, st.score - static_cast<int>(steps));
+                        st.lastUpdateTs += steps * std::max(1, te.decaySec);
+                    }
+                }
+            }
+
+            const int prev = st.score;
+
+            st.score += te.scoreAdd;
+            if (st.score < 0)
+            {
+                st.score = 0;
+            }
+            if (st.score > 100000)
+            {
+                st.score = 100000;
+            }
+
+            st.lastEventTs = nowTs;
+            if (st.lastUpdateTs == 0)
+            {
+                st.lastUpdateTs = nowTs;
+            }
+
+            out.score = st.score;
+            out.crossedSuspect = (prev < te.suspectScore && st.score >= te.suspectScore);
+        }
+
+        return out;
+    }
+
+    bool maybeSendTrustUpdate(std::uint64_t modifierId,
+                              const std::string &ruleId,
+                              const RuleLevel &cfg,
+                              TrustState introTrust,
+                              const SoftScoreResult &softScore,
+                              std::int64_t nowTs)
+    {
+        const char *trustEvent = trustUpdateEventForRuleId(ruleId);
+        if (nullptr == trustEvent)
+        {
+            return false;
+        }
+
+        if (modifierId == 0 || nullptr == g_guestHandle)
+        {
+            return false;
+        }
+
+        if (introTrust == TrustState::Suspect)
+        {
+            return false;
+        }
+
+        const bool tracing = isTracingRuleId(ruleId);
+        if (tracing && introTrust == TrustState::Benign)
+        {
+            return false;
+        }
+
+        if (0 == std::strcmp(trustEvent, "bpf"))
+        {
+            if (!(softScore.enabled && softScore.crossedSuspect) && !cfg.trust.immediateSuspect)
+            {
+                return false;
+            }
+        }
+
+        bool sendTrustUpdate = true;
+        const std::int64_t cooldownSec = trustUpdateCooldownSec(trustEvent);
+        if (cooldownSec > 0)
+        {
+            const bool bypassCooldown = cfg.trust.immediateSuspect || softScore.crossedSuspect;
+
+            std::lock_guard<std::mutex> lock(trustUpdateCooldownMutex);
+            const TrustUpdateCooldownKey key{modifierId, trustEvent};
+            auto it = trustUpdateLastSent.find(key);
+
+            if (!bypassCooldown &&
+                it != trustUpdateLastSent.end() &&
+                nowTs > it->second &&
+                (nowTs - it->second) < cooldownSec)
+            {
+                sendTrustUpdate = false;
+            }
+            else
+            {
+                trustUpdateLastSent[key] = nowTs;
+            }
+        }
+
+        if (!sendTrustUpdate)
+        {
+            return false;
+        }
+
+        unsigned weight = cfg.trust.immediateSuspect ? 3u : 1u;
+        if (softScore.crossedSuspect)
+        {
+            weight = std::max(3u, weight);
+        }
+
+        std::ostringstream cmd;
+        cmd << "!rk_trust_update " << std::dec << modifierId << " " << trustEvent;
+        if (weight != 1u)
+        {
+            cmd << " " << std::dec << weight;
+        }
+        g_guestHandle->submitIntrocoreCommand(cmd.str());
+        return true;
+    }
+
     void onEvent(const EVENT_ROOTKIT_VIOLATION &info, const std::string & /*eventUUID*/)
     {
         if (!policy.isLoaded())
@@ -1393,25 +1751,52 @@ struct RootkitBehaviorBaseline::Impl
         const TrustState introTrust =
             trustStateFromIntrocoreModifierTrust(static_cast<std::uint32_t>(info.ModifierTrust));
 
+        const std::uint64_t modId = static_cast<std::uint64_t>(info.ModifierId);
+
         // We may end up expiring a previous window for this key; handle it immediately outside the lock.
         std::vector<AggEntry> expired;
+        bool trustUpdateNow = false;
+        std::uint64_t trustUpdateModId = 0;
+        std::uint32_t trustUpdateTrustRaw = 0;
+        std::string trustUpdateRuleId;
+        RuleLevel trustUpdateCfg;
 
         {
             std::lock_guard<std::mutex> lock(aggMutex);
 
             const std::size_t maxEntries = policy.maxEntries();
-            if (agg.size() >= maxEntries && agg.find(aggKey) == agg.end())
+            auto it = agg.find(aggKey);
+            if (agg.size() >= maxEntries && it == agg.end())
             {
-                // Evict an arbitrary entry to keep memory bounded.
-                agg.erase(agg.begin());
+                // Evict the least recently updated key to keep memory bounded.
+                if (!aggLru.empty())
+                {
+                    auto lruLast = std::prev(aggLru.end());
+                    const std::string victimKey = *lruLast;
+                    aggLru.erase(lruLast);
+
+                    auto itVictim = agg.find(victimKey);
+                    if (itVictim != agg.end())
+                    {
+                        agg.erase(itVictim);
+                        evictedKeys++;
+                    }
+                }
+                else if (!agg.empty())
+                {
+                    // Fallback (should not happen): keep memory bounded even if LRU state is empty.
+                    agg.erase(agg.begin());
+                    evictedKeys++;
+                }
             }
 
-            auto it = agg.find(aggKey);
+            it = agg.find(aggKey);
             if (it != agg.end())
             {
-                if (nowTs >= it->second.windowEndTs)
+                if (nowTs >= it->second.entry.windowEndTs)
                 {
-                    expired.push_back(it->second);
+                    expired.push_back(it->second.entry);
+                    aggLru.erase(it->second.lruIt);
                     agg.erase(it);
                     it = agg.end();
                 }
@@ -1426,7 +1811,7 @@ struct RootkitBehaviorBaseline::Impl
                 e.subjectImage = subject.image;
                 e.subjectCallsite = subject.callsite;
                 e.targetKey = targetKey;
-                e.modifierId = static_cast<std::uint64_t>(info.ModifierId);
+                e.modifierId = modId;
                 e.introModifierTrustRaw = static_cast<std::uint32_t>(info.ModifierTrust);
 
                 const BehaviorPolicy::Decision d =
@@ -1446,12 +1831,20 @@ struct RootkitBehaviorBaseline::Impl
                 e.samplePid = 0;
                 e.sampleDesc.clear();
 
-                auto ins = agg.emplace(aggKey, std::move(e));
+                aggLru.push_front(aggKey);
+                AggState st;
+                st.entry = std::move(e);
+                st.lruIt = aggLru.begin();
+
+                auto ins = agg.emplace(aggKey, std::move(st));
                 it = ins.first;
             }
 
-            AggEntry &cur = it->second;
-            cur.modifierId = std::max<std::uint64_t>(cur.modifierId, static_cast<std::uint64_t>(info.ModifierId));
+            // Touch LRU (most recently updated first).
+            aggLru.splice(aggLru.begin(), aggLru, it->second.lruIt);
+
+            AggEntry &cur = it->second.entry;
+            cur.modifierId = std::max<std::uint64_t>(cur.modifierId, modId);
             cur.introModifierTrustRaw =
                 std::max<std::uint32_t>(cur.introModifierTrustRaw, static_cast<std::uint32_t>(info.ModifierTrust));
             cur.count++;
@@ -1466,6 +1859,23 @@ struct RootkitBehaviorBaseline::Impl
                 cur.sampleDesc = std::string(info.Description);
                 cur.samplePid = info.Header.CurrentProcess.Pid;
             }
+
+            if (!cur.trustUpdateSent && cur.count >= cur.cfg.thresholdCount)
+            {
+                const char *trustEvent = trustUpdateEventForRuleId(cur.ruleId);
+                if (nullptr != trustEvent &&
+                    0 != std::strcmp(trustEvent, "bpf") &&
+                    cur.modifierId != 0 &&
+                    nullptr != g_guestHandle)
+                {
+                    trustUpdateNow = true;
+                    trustUpdateModId = cur.modifierId;
+                    trustUpdateTrustRaw = cur.introModifierTrustRaw;
+                    trustUpdateRuleId = cur.ruleId;
+                    trustUpdateCfg = cur.cfg;
+                    cur.trustUpdateSent = true;
+                }
+            }
         }
 
         if (!expired.empty())
@@ -1475,6 +1885,13 @@ struct RootkitBehaviorBaseline::Impl
             {
                 expiredQueue.emplace_back(std::move(e));
             }
+        }
+
+        if (trustUpdateNow)
+        {
+            SoftScoreResult none;
+            const TrustState aggTrust = trustStateFromIntrocoreModifierTrust(trustUpdateTrustRaw);
+            (void)maybeSendTrustUpdate(trustUpdateModId, trustUpdateRuleId, trustUpdateCfg, aggTrust, none, nowTs);
         }
     }
 
@@ -1509,17 +1926,19 @@ struct RootkitBehaviorBaseline::Impl
             {
                 for (auto &kv : agg)
                 {
-                    expired.push_back(kv.second);
+                    expired.push_back(kv.second.entry);
                 }
                 agg.clear();
+                aggLru.clear();
             }
             else
             {
                 for (auto it = agg.begin(); it != agg.end();)
                 {
-                    if (nowTs >= it->second.windowEndTs)
+                    if (nowTs >= it->second.entry.windowEndTs)
                     {
-                        expired.push_back(it->second);
+                        expired.push_back(it->second.entry);
+                        aggLru.erase(it->second.lruIt);
                         it = agg.erase(it);
                     }
                     else
@@ -1566,11 +1985,7 @@ struct RootkitBehaviorBaseline::Impl
 
             const TrustState introTrust = trustStateFromIntrocoreModifierTrust(e.introModifierTrustRaw);
 
-            const bool isTracingRule =
-                (e.ruleId == "RK-TRACE-PATCH" ||
-                 e.ruleId == "RK-FTRACE-REGISTER" || e.ruleId == "RK-FTRACE-UNREGISTER" ||
-                 e.ruleId == "RK-KPROBE-REGISTER" || e.ruleId == "RK-KPROBE-UNREGISTER" ||
-                 e.ruleId == "RK-KRETPROBE-REGISTER" || e.ruleId == "RK-KRETPROBE-UNREGISTER");
+            const bool isTracingRule = isTracingRuleId(e.ruleId);
 
             std::uint32_t outSeverity = e.maxSeverity;
             if (e.cfg.severityMode == SeverityMode::Fixed)
@@ -1582,22 +1997,11 @@ struct RootkitBehaviorBaseline::Impl
                 outSeverity = 100;
             }
 
-            const char *trustEvent = trustUpdateEventForRuleId(e.ruleId);
-            if (nullptr != trustEvent &&
-                e.modifierId != 0 &&
-                nullptr != g_guestHandle &&
-                introTrust != TrustState::Suspect &&
-                !(introTrust == TrustState::Benign && isTracingRule))
+            const SoftScoreResult softScore = updateSoftScore(e.modifierId, e.cfg.trust, nowTs);
+
+            if (!e.trustUpdateSent)
             {
-                // Suggest a trust-window update in introcore; actual state transitions remain introcore-owned.
-                const unsigned weight = e.cfg.trust.immediateSuspect ? 3u : 1u;
-                std::ostringstream cmd;
-                cmd << "!rk_trust_update " << std::dec << e.modifierId << " " << trustEvent;
-                if (weight != 1u)
-                {
-                    cmd << " " << std::dec << weight;
-                }
-                g_guestHandle->submitIntrocoreCommand(cmd.str());
+                (void)maybeSendTrustUpdate(e.modifierId, e.ruleId, e.cfg, introTrust, softScore, nowTs);
             }
 
             if (introTrust == TrustState::Benign && isTracingRule)
@@ -1617,6 +2021,11 @@ struct RootkitBehaviorBaseline::Impl
                           << " max_sev=" << e.maxSeverity
                           << " out_sev=" << outSeverity
                           << " trust=" << trustStateToString(introTrust)
+                          << (softScore.enabled
+                                  ? (" soft_score=" + std::to_string(softScore.score) + "/" +
+                                     std::to_string(softScore.threshold) +
+                                     (softScore.crossedSuspect ? " soft_cross=1" : ""))
+                                  : "")
                           << " sample='" << e.sampleDesc << "'"
                           << std::flush;
 
@@ -1641,13 +2050,16 @@ struct RootkitBehaviorBaseline::Impl
 	                            << ",\"subject_callsite\":\"" << jsonEscape(e.subjectCallsite) << "\""
 	                            << ",\"subject_key\":\"" << jsonEscape(e.subjectKey) << "\""
 	                            << ",\"target\":\"" << jsonEscape(e.targetKey) << "\""
-                            << ",\"window_sec\":" << std::dec << e.cfg.windowSec
-                            << ",\"count\":" << e.count
-                            << ",\"max_severity\":" << e.maxSeverity
-                            << ",\"out_severity\":" << outSeverity
-                            << ",\"trust\":\"" << trustStateToString(introTrust) << "\""
-                            << ",\"sample\":\"" << jsonEscape(e.sampleDesc) << "\""
-                            << "}\n";
+	                            << ",\"window_sec\":" << std::dec << e.cfg.windowSec
+	                            << ",\"count\":" << e.count
+	                            << ",\"max_severity\":" << e.maxSeverity
+	                            << ",\"out_severity\":" << outSeverity
+	                            << ",\"trust\":\"" << trustStateToString(introTrust) << "\""
+	                            << (softScore.enabled ? (",\"soft_score\":" + std::to_string(softScore.score)) : "")
+	                            << (softScore.enabled ? (",\"soft_score_th\":" + std::to_string(softScore.threshold)) : "")
+	                            << (softScore.enabled && softScore.crossedSuspect ? ",\"soft_cross\":1" : "")
+	                            << ",\"sample\":\"" << jsonEscape(e.sampleDesc) << "\""
+	                            << "}\n";
                 }
             }
         }
@@ -1668,11 +2080,23 @@ struct RootkitBehaviorBaseline::Impl
         {
             std::lock_guard<std::mutex> lock(aggMutex);
             agg.clear();
+            aggLru.clear();
+            evictedKeys = 0;
         }
 
         {
             std::lock_guard<std::mutex> lock(expiredMutex);
             expiredQueue.clear();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(softScoreMutex);
+            softScores.clear();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(trustUpdateCooldownMutex);
+            trustUpdateLastSent.clear();
         }
     }
 
@@ -1688,6 +2112,7 @@ struct RootkitBehaviorBaseline::Impl
         {
             std::lock_guard<std::mutex> lock(aggMutex);
             st.activeKeys = agg.size();
+            st.evictedKeys = evictedKeys;
         }
         {
             std::lock_guard<std::mutex> lock(expiredMutex);
@@ -1699,10 +2124,18 @@ struct RootkitBehaviorBaseline::Impl
     BehaviorPolicy policy;
 
     std::mutex aggMutex;
-    std::unordered_map<std::string, AggEntry> agg;
+    std::unordered_map<std::string, AggState> agg;
+    std::list<std::string> aggLru;
+    unsigned long long evictedKeys = 0;
 
     std::mutex expiredMutex;
     std::vector<AggEntry> expiredQueue;
+
+    std::mutex softScoreMutex;
+    std::unordered_map<std::uint64_t, SoftScoreState> softScores;
+
+    std::mutex trustUpdateCooldownMutex;
+    std::unordered_map<TrustUpdateCooldownKey, std::int64_t, TrustUpdateCooldownKeyHash> trustUpdateLastSent;
 
     std::atomic<bool> stop;
     std::thread flushThread;

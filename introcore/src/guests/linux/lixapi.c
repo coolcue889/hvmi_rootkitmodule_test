@@ -140,33 +140,33 @@ const LIX_FN_DETOUR gLixHookHandlersx64[] =
     //
     // CV‑3 行为视图: commit_creds detour, 用于建立提权调用历史。
     //
-    __init_detour_entry(commit_creds,             IntLixCommitCredsHandle,   DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(commit_creds,             IntLixCommitCredsHandle,   INTRO_OPT_EVENT_ROOTKIT),
 
     //
     // CV‑1: 进程生命周期建模 – 依赖 fork/exec/exit detour 维护 gLixTasks 视图。
     //
-    __init_detour_entry(wake_up_new_task,         IntLixTaskHandleFork,      DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(flush_old_exec,           IntLixTaskHandleExec,      DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(begin_new_exec,           IntLixTaskHandleExec,      DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(do_exit,                  IntLixTaskHandleDoExit,    DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(wake_up_new_task,         IntLixTaskHandleFork,      INTRO_OPT_EVENT_PROCESSES),
+    __init_detour_entry(flush_old_exec,           IntLixTaskHandleExec,      INTRO_OPT_EVENT_PROCESSES),
+    __init_detour_entry(begin_new_exec,           IntLixTaskHandleExec,      INTRO_OPT_EVENT_PROCESSES),
+    __init_detour_entry(do_exit,                  IntLixTaskHandleDoExit,    INTRO_OPT_EVENT_PROCESSES),
 
     //
     // 模块加载/卸载 detour: 原有 HVMI 驱动视图，用于维护 KERNEL_DRIVER 列表（CV‑4 逻辑视图）。
     //
-    __init_detour_entry(module_param_sysfs_setup, IntDriverLoadHandler,      DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(module_param_sysfs_remove,IntDriverUnloadHandler,    DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(module_param_sysfs_setup, IntDriverLoadHandler,      INTRO_OPT_EVENT_MODULES),
+    __init_detour_entry(module_param_sysfs_remove,IntDriverUnloadHandler,    INTRO_OPT_EVENT_MODULES),
 
     //
     // 与 CV‑4 (模块视图) 直接相关: do_init_module/free_module detour,
     // 用于独立维护物理模块视图（gLixRkModulePhysView）。
     //
-    __init_detour_entry(do_init_module,           IntLixDoInitModuleHandle,  DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(free_module,              IntLixFreeModuleHandle,    DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(do_init_module,           IntLixDoInitModuleHandle,  INTRO_OPT_EVENT_MODULES),
+    __init_detour_entry(free_module,              IntLixFreeModuleHandle,    INTRO_OPT_EVENT_MODULES),
 
     //
     // CV‑1B: 真实 /proc 行为视图 – getdents64 detour，仅做轻量事件上报，不改变 guest 语义。
     //
-    __init_detour_entry(__x64_sys_getdents64,     IntLixGetdents64Handle,    DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(__x64_sys_getdents64,     IntLixGetdents64Handle,    INTRO_OPT_EVENT_PROCESSES),
 
     //
     // OS 崩溃事件: panic/crash_kexec detour。
@@ -206,28 +206,28 @@ const LIX_FN_DETOUR gLixHookHandlersx64[] =
 
     // ---- Rootkit 行为视图 detour ----
     // Netfilter（CV‑8 行为视图）
-    __init_detour_entry(nf_register_net_hook,    IntLixNfRegisterNetHookHandle,  DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(nf_unregister_net_hook,  IntLixNfUnregisterNetHookHandle,DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(nf_register_net_hook,    IntLixNfRegisterNetHookHandle,  INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(nf_unregister_net_hook,  IntLixNfUnregisterNetHookHandle,INTRO_OPT_EVENT_ROOTKIT),
     //
     // 符号枚举行为视图（kallsyms_lookup_name）
-    __init_detour_entry(kallsyms_lookup_name,   IntLixKsymLookupHandle,          DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(kallsyms_lookup_name,   IntLixKsymLookupHandle,          INTRO_OPT_EVENT_ROOTKIT),
     
     // text_poke / ftrace patch 视图
-    __init_detour_entry(text_poke,              IntLixTextPokeHandler,          DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(__text_poke,            IntLixTextPokeHandler,          DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(ftrace_write,           IntLixFtraceHandler,            DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(text_poke,              IntLixTextPokeHandler,          INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(__text_poke,            IntLixTextPokeHandler,          INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(ftrace_write,           IntLixFtraceHandler,            INTRO_OPT_EVENT_ROOTKIT),
 
     // ftrace/kprobe 注册/注销行为视图（强识别，低频事件）
-    __init_detour_entry(register_ftrace_function,   IntLixFtraceRegisterFunctionHandle,     DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(unregister_ftrace_function, IntLixFtraceUnregisterFunctionHandle,   DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(register_kprobe,            IntLixKprobeRegisterHandle,             DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(unregister_kprobe,          IntLixKprobeUnregisterHandle,           DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(register_kretprobe,         IntLixKretprobeRegisterHandle,          DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(unregister_kretprobe,       IntLixKretprobeUnregisterHandle,        DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(register_ftrace_function,   IntLixFtraceRegisterFunctionHandle,     INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(unregister_ftrace_function, IntLixFtraceUnregisterFunctionHandle,   INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(register_kprobe,            IntLixKprobeRegisterHandle,             INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(unregister_kprobe,          IntLixKprobeUnregisterHandle,           INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(register_kretprobe,         IntLixKretprobeRegisterHandle,          INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(unregister_kretprobe,       IntLixKretprobeUnregisterHandle,        INTRO_OPT_EVENT_ROOTKIT),
     
     // eBPF 行为视图（CV‑11）
-    __init_detour_entry(__x64_sys_bpf,           IntLixBpfSyscallHandle,          DETOUR_ENABLE_ALWAYS),
-    __init_detour_entry(sys_bpf,                 IntLixBpfSyscallHandle,          DETOUR_ENABLE_ALWAYS),
+    __init_detour_entry(__x64_sys_bpf,           IntLixBpfSyscallHandle,          INTRO_OPT_EVENT_ROOTKIT),
+    __init_detour_entry(sys_bpf,                 IntLixBpfSyscallHandle,          INTRO_OPT_EVENT_ROOTKIT),
 };
 
 
@@ -419,7 +419,18 @@ IntLixApiHookAll(
                 descriptorCount++;
 
                 BOOLEAN mustValidate = FALSE;
-                status = IntLixApiHook(&gLixHookHandlersx64[j], &mustValidate);
+                const LIX_FN_DETOUR *fnDetour = &gLixHookHandlersx64[j];
+
+                // If the detour is not requested by the current options, do not install it at all.
+                // This avoids patching hot-path kernel functions (fork/exec/exit/etc) and reduces
+                // VMEXIT overhead for "HVMI-on baseline" performance measurements.
+                if (fnDetour->EnableFlags != DETOUR_ENABLE_ALWAYS &&
+                    0 == (gGuest.CoreOptions.Current & fnDetour->EnableFlags))
+                {
+                    break;
+                }
+
+                status = IntLixApiHook(fnDetour, &mustValidate);
                 if (!INT_SUCCESS(status))
                 {
                     ERROR("[ERROR] Failed to set hook, status: 0x%x\n", status);

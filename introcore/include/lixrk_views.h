@@ -119,6 +119,21 @@ IntLixRkBuildProcessViewsPaged(
     _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
     );
 
+INTSTATUS
+IntLixRkInitProcessViews(
+    _Out_ LIX_RK_PROCESS_VIEWS **Views,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    );
+
+INTSTATUS
+IntLixRkProcessViewsCollectPhysicalPaged(
+    _Inout_ LIX_RK_PROCESS_VIEWS *Views,
+    _In_ DWORD MaxTasks,
+    _Inout_ LIX_TASK_ITER_CURSOR *Cursor,
+    _Out_opt_ BOOLEAN *Completed,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    );
+
 void
 IntLixRkFreeProcessViews(
     _Inout_ LIX_RK_PROCESS_VIEWS **Views
@@ -171,10 +186,12 @@ typedef struct _LIX_RK_MODULE_ENTRY
 typedef struct _LIX_RK_MODULE_VIEWS
 {
     DWORD               LogicalCount;   ///< 逻辑视图中模块数量（modules 链表）
-    DWORD               PhysicalCount;  ///< 物理视图中模块数量（module_alloc / 扫描等）
+    DWORD               PhysicalCount;  ///< 物理视图中模块数量（KERNEL_DRIVER / detour / 扫描等）
+    DWORD               SysfsCount;     ///< sysfs 视图中模块数量（module_kset kobject 列表）
 
     LIX_RK_MODULE_ENTRY *Logical;       ///< 逻辑视图条目数组
     LIX_RK_MODULE_ENTRY *Physical;      ///< 物理视图条目数组（当前实现中为占位）
+    LIX_RK_MODULE_ENTRY *Sysfs;         ///< sysfs 视图条目数组（可选，缺少符号时为空）
 } LIX_RK_MODULE_VIEWS;
 
 
@@ -229,6 +246,32 @@ typedef struct _LIX_RK_SOCKET_VIEWS
 
 INTSTATUS
 IntLixRkBuildSocketViews(
+    _Out_ LIX_RK_SOCKET_VIEWS **Views,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    );
+
+//
+// P0-4: CV-7 stability/perf helpers.
+//  - Allow building a socket view window in batches, so we can spread FD scanning across timer ticks.
+//  - The caller owns the returned Views and must free it with IntLixRkFreeSocketViews.
+//
+INTSTATUS
+IntLixRkInitSocketViews(
+    _Out_ LIX_RK_SOCKET_VIEWS **Views,
+    _In_ BOOLEAN IncludeLogical
+    );
+
+INTSTATUS
+IntLixRkSocketViewsCollectPhysicalPaged(
+    _Inout_ LIX_RK_SOCKET_VIEWS *Views,
+    _In_ DWORD MaxTasks,
+    _Inout_ LIX_TASK_ITER_CURSOR *TaskCursor,
+    _Out_opt_ BOOLEAN *Completed,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    );
+
+INTSTATUS
+IntLixRkBuildSocketViewsPhysicalOnly(
     _Out_ LIX_RK_SOCKET_VIEWS **Views,
     _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
     );

@@ -5,7 +5,15 @@
 #include "lixidt.h"
 #include "alerts.h"
 #include "hook.h"
+#include "lixeptopt.h"
 #include "lixrk_baseline.h"   // IntLixRkBaselineCheckAnchorsSource / IsEnabled
+
+enum
+{
+    LIX_IDT_EPT_OPT_FAMILY_STATIC_WRITE = 2U,
+    LIX_IDT_EPT_OPT_SOURCE_HOT_WRITE    = 2U,
+    LIX_IDT_EPT_OPT_MODE_STRICT         = 0U,
+};
 
 
 static INTSTATUS
@@ -38,7 +46,6 @@ IntLixIdtWriteHandler(
 
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Hook);
-    UNREFERENCED_PARAMETER(Address);
 
     if (Action == NULL)
     {
@@ -123,6 +130,16 @@ IntLixIdtWriteHandler(
     }
 
     IntPolicyCoreForceBetaIfNeeded(INTRO_OPT_PROT_KM_IDT, Action);
+
+    if (*Action == introGuestAllowed)
+    {
+        IntLixEptOptRequestOpenBestEffort(Address,
+                                          IG_EPT_HOOK_WRITE,
+                                          0U,
+                                          LIX_IDT_EPT_OPT_FAMILY_STATIC_WRITE,
+                                          LIX_IDT_EPT_OPT_SOURCE_HOT_WRITE,
+                                          "LIX-IDT");
+    }
 
     //
     // 将 IDT 写事件纳入 Rootkit 基线体系:
@@ -230,38 +247,40 @@ IntLixIdtProtectOnCpu(
 
     TRACE("[HOOK] Hooking IDT (0x20 entries) for CPU %d @ 0x%016llx\n", CpuNumber, idtBase);
 
-    status = IntHookObjectHookRegion(gGuest.VcpuArray[CpuNumber].IdtHookObject,
-                                     0,
-                                     idtBase,
-                                     IDT_DESC_SIZE64 * 0x20,
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixIdtWriteHandler,
-                                     NULL,
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(gGuest.VcpuArray[CpuNumber].IdtHookObject,
+                                           0,
+                                           idtBase,
+                                           IDT_DESC_SIZE64 * 0x20,
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixIdtWriteHandler,
+                                           NULL,
+                                           0,
+                                           LIX_IDT_EPT_OPT_FAMILY_STATIC_WRITE,
+                                           LIX_IDT_EPT_OPT_MODE_STRICT,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] Failed hooking IDT at 0x%016llx for CPU %d: 0x%08x\n", idtBase, CpuNumber, status);
         return status;
     }
-
     TRACE("[HOOK] Hooking IDT Int80 for CPU %d @ 0x%016llx\n", CpuNumber, idtBase + IDT_DESC_SIZE64 * 0x80);
 
-    status = IntHookObjectHookRegion(gGuest.VcpuArray[CpuNumber].IdtHookObject,
-                                     0,
-                                     idtBase + IDT_DESC_SIZE64 * 0x80,
-                                     IDT_DESC_SIZE64,
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixIdtWriteHandler,
-                                     NULL,
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(gGuest.VcpuArray[CpuNumber].IdtHookObject,
+                                           0,
+                                           idtBase + IDT_DESC_SIZE64 * 0x80,
+                                           IDT_DESC_SIZE64,
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixIdtWriteHandler,
+                                           NULL,
+                                           0,
+                                           LIX_IDT_EPT_OPT_FAMILY_STATIC_WRITE,
+                                           LIX_IDT_EPT_OPT_MODE_STRICT,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] Failed hooking entry 80 of IDT at 0x%016llx for CPU %d: 0x%08x\n", idtBase, CpuNumber, status);
         return status;
     }
-
     return INT_STATUS_SUCCESS;
 }
 
@@ -311,6 +330,7 @@ IntLixIdtUnprotectAll(
             if (!INT_SUCCESS(status))
             {
                 ERROR("[ERROR] Failed removing idt hook object: 0x%08x\n", status);
+                continue;
             }
         }
     }

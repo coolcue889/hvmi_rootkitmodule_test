@@ -6,11 +6,19 @@
 #include "alerts.h"
 #include "decoder.h"
 #include "hook.h"
+#include "lixeptopt.h"
 #include "lixstack.h"
 #include "lixksym.h"
 
 
 #define LIX_VDSO_GPA_HOOK_PAGE_COUNT    3
+
+enum
+{
+    LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE = 3U,
+    LIX_VDSO_EPT_OPT_SOURCE_HOT_WRITE     = 2U,
+    LIX_VDSO_EPT_OPT_MODE_DEFERRED_VERIFY = 2U,
+};
 
 static void *gVdsoHook = NULL;
 static void *gVdsoGpaHook[LIX_VDSO_GPA_HOOK_PAGE_COUNT];
@@ -249,6 +257,16 @@ IntLixVdsoHandleWriteCommon(
 
     IntPolicyCoreForceBetaIfNeeded(INTRO_OPT_PROT_KM_VDSO, Action);
 
+    if (*Action == introGuestAllowed)
+    {
+        IntLixEptOptRequestOpenBestEffort(Address,
+                                          IG_EPT_HOOK_WRITE,
+                                          0U,
+                                          LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                          LIX_VDSO_EPT_OPT_SOURCE_HOT_WRITE,
+                                          "LIX-VDSO");
+    }
+
     return INT_STATUS_SUCCESS;
 }
 
@@ -307,6 +325,12 @@ IntLixVdsoHandleWrite(
     if (IntLixVdsoIsInitWrite(pRegs->Rip))
     {
         *Action = introGuestAllowed;
+        IntLixEptOptRequestOpenBestEffort(Address,
+                                          IG_EPT_HOOK_WRITE,
+                                          0U,
+                                          LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                          LIX_VDSO_EPT_OPT_SOURCE_HOT_WRITE,
+                                          "LIX-VDSO");
         return INT_STATUS_SUCCESS;
     }
 
@@ -318,6 +342,12 @@ IntLixVdsoHandleWrite(
             if (IntLixVdsoIsInitWrite(st.Traces[i].ReturnAddress))
             {
                 *Action = introGuestAllowed;
+                IntLixEptOptRequestOpenBestEffort(Address,
+                                                  IG_EPT_HOOK_WRITE,
+                                                  0U,
+                                                  LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                                  LIX_VDSO_EPT_OPT_SOURCE_HOT_WRITE,
+                                                  "LIX-VDSO");
                 return INT_STATUS_SUCCESS;
             }
         }
@@ -619,20 +649,23 @@ IntLixVdsoDynamicProtectRelocate(
             return INT_STATUS_NOT_INITIALIZED_HINT;
         }
 
-        status = IntHookGpaSetHook(physAddr,
-                                   PAGE_SIZE,
-                                   IG_EPT_HOOK_WRITE,
-                                   IntLixVdsoHandleWrite,
-                                   (void *)(introObjectTypeVdso),
-                                   0,
-                                   0,
-                                   (HOOK_GPA **)(&gVdsoGpaHook[index]));
+        status = IntHookGpaSetHookEptOpt(physAddr,
+                                         PAGE_SIZE,
+                                         IG_EPT_HOOK_WRITE,
+                                         IntLixVdsoHandleWrite,
+                                         (void *)(introObjectTypeVdso),
+                                         0,
+                                         0,
+                                         LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                         LIX_VDSO_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                         (HOOK_GPA **)(&gVdsoGpaHook[index]));
 
         if (!INT_SUCCESS(status))
         {
             ERROR("[ERROR] IntHookGpaSetHook failed: 0x%08x\n", status);
             return status;
         }
+
         index++;
 
         TRACE("[LIX-VDSO] Protecting VDSO physical page: 0x%llx.\n", physAddr);
@@ -675,15 +708,17 @@ IntLixVdsoDynamicProtectNonRelocate(
         return INT_STATUS_NOT_NEEDED_HINT;
     }
 
-    status = IntHookObjectHookRegion(gVdsoHook,
-                                     0,
-                                     gLixGuest->Vdso.VdsoStart,
-                                     hookSize,
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixVdsoHandleWrite,
-                                     (void *)(introObjectTypeVdso),
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(gVdsoHook,
+                                           0,
+                                           gLixGuest->Vdso.VdsoStart,
+                                           hookSize,
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixVdsoHandleWrite,
+                                           (void *)(introObjectTypeVdso),
+                                           0,
+                                           LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                           LIX_VDSO_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] Failed setting hook on vdso: 0x%08x!\n", status);
@@ -698,15 +733,17 @@ IntLixVdsoDynamicProtectNonRelocate(
     {
         hookSize = ALIGN_UP(gLixGuest->Vdso.Vdso32End - gLixGuest->Vdso.Vdso32Start, PAGE_SIZE);
 
-        status = IntHookObjectHookRegion(gVdsoHook,
-                                         0,
-                                         gLixGuest->Vdso.Vdso32Start,
-                                         hookSize,
-                                         IG_EPT_HOOK_WRITE,
-                                         IntLixVdsoHandleWrite,
-                                         (void *)(introObjectTypeVdso),
-                                         0,
-                                         NULL);
+        status = IntHookObjectHookRegionEptOpt(gVdsoHook,
+                                               0,
+                                               gLixGuest->Vdso.Vdso32Start,
+                                               hookSize,
+                                               IG_EPT_HOOK_WRITE,
+                                               IntLixVdsoHandleWrite,
+                                               (void *)(introObjectTypeVdso),
+                                               0,
+                                               LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                               LIX_VDSO_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                               NULL);
         if (!INT_SUCCESS(status))
         {
             ERROR("[ERROR] Failed setting hook on vdso: 0x%08x!\n", status);
@@ -824,15 +861,17 @@ IntLixVdsoFixedProtect(
 
     gLixGuest->Vdso.Vsyscall = LIX_VDSO_FIXED;
 
-    status = IntHookObjectHookRegion(gVdsoHook,
-                                     0,
-                                     gLixGuest->Vdso.Vsyscall,
-                                     PAGE_SIZE,
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixVdsoHandleWriteCommon,
-                                     (void *)(introObjectTypeVsyscall),
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(gVdsoHook,
+                                           0,
+                                           gLixGuest->Vdso.Vsyscall,
+                                           PAGE_SIZE,
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixVdsoHandleWriteCommon,
+                                           (void *)(introObjectTypeVsyscall),
+                                           0,
+                                           LIX_VDSO_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                           LIX_VDSO_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] Failed setting hook on vsyscall with status: 0x%08x\n", status);
@@ -934,7 +973,11 @@ IntLixVdsoUnprotect(
 {
     if (NULL != gVdsoHook)
     {
-        IntHookObjectDestroy((HOOK_OBJECT_DESCRIPTOR **)&gVdsoHook, 0);
+        INTSTATUS status = IntHookObjectDestroy((HOOK_OBJECT_DESCRIPTOR **)&gVdsoHook, 0);
+        if (!INT_SUCCESS(status))
+        {
+            ERROR("[ERROR] IntHookObjectDestroy failed for VDSO hooks: 0x%08x\n", status);
+        }
     }
 
     for (DWORD index = 0; index < ARRAYSIZE(gVdsoGpaHook); index++)
@@ -945,6 +988,7 @@ IntLixVdsoUnprotect(
             if (!INT_SUCCESS(status))
             {
                 ERROR("[ERROR] IntHookGpaDeleteHook failed with status: 0x%08x\n", status);
+                continue;
             }
         }
     }

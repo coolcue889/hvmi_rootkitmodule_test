@@ -94,6 +94,20 @@ IntLixRkBaselineIsEnabled(
     void
     );
 
+// Fine-grained static-anchor monitor lifecycle control (EPT write monitor only).
+// This does not change baseline values/check logic; it only controls whether
+// event-driven write hooks are installed/kept for a given anchor.
+INTSTATUS
+IntLixRkBaselineSetAnchorMonitorEnabled(
+    _In_z_ const CHAR *AnchorName,
+    _In_ BOOLEAN Enabled
+    );
+
+BOOLEAN
+IntLixRkBaselineIsAnchorMonitorEnabled(
+    _In_z_ const CHAR *AnchorName
+    );
+
 //
 // Optional: inline-hook EXEC behavior tracking.
 // This installs short-lived EPT EXEC hooks on parsed inline jump targets when a code anchor tamper is detected.
@@ -109,6 +123,12 @@ IntLixRkBaselineSetInlineExecEnabled(
 BOOLEAN
 IntLixRkBaselineIsInlineExecEnabled(
     void
+    );
+
+// Best-effort expiration for inline EXEC hooks that were installed but never hit (page-granular).
+void
+IntLixRkBaselineExpireInlineExecHooks(
+    _In_ QWORD NowTick
     );
 
 BOOLEAN
@@ -157,8 +177,15 @@ typedef struct _LIX_RK_ANCHOR_DIFF
 
     DWORD                       ModuleNameHash; // 可选: 模块名的 CRC32
 
+    // Best-effort execution context when the diff was recorded (may be 0 for periodic checks).
+    DWORD                       Cpu;            // VCPU index
+    DWORD                       CtxDigest;      // Optional call-path digest (0 if unavailable)
+
     // 修改者标识: 指向当前会话内维护的 LIX_RK_MODIFIER::Id；0 表示未知/未归类。
     QWORD                       ModifierId;
+
+    QWORD                       Rip;            // Best-effort callsite RIP for the write/trigger
+    QWORD                       Cr3;            // Best-effort process context (CR3)
 
     QWORD                       OldValue;       // 变化前的锚点值(通常是当前基线值)
     QWORD                       NewValue;       // 变化后的锚点值
@@ -214,7 +241,8 @@ typedef enum _LIX_RK_TRUST_EVENT
     lixRkTrustEventInlineHook,
     lixRkTrustEventNfHook,
     lixRkTrustEventTracePatch,
-    lixRkTrustEventBpfSyscall
+    lixRkTrustEventBpfSyscall,
+    lixRkTrustEventTraceReg
 } LIX_RK_TRUST_EVENT;
 
 void
@@ -243,6 +271,30 @@ IntLixRkTrustQuery(
     );
 
 //
+// Trust configuration (runtime-tunable; persisted in baseline.json as "trust_config").
+//
+typedef struct _LIX_RK_TRUST_CONFIG
+{
+    DWORD   WindowSec;          // Sliding window length (seconds)
+    DWORD   DownHigh;           // High-event threshold to downgrade to Suspect
+    DWORD   UpSec;              // Silent/high-free time to auto-upgrade to Benign
+    DWORD   PendingMax;         // Pending diff total threshold
+    DWORD   PendingDup;         // Pending diff distinct anchor threshold
+    DWORD   SymEnumHighStep;    // SymEnum events per 1 high-event
+    BOOLEAN AutoUpgradeBenign;  // Enable Monitored -> Benign auto-upgrade
+} LIX_RK_TRUST_CONFIG;
+
+void
+IntLixRkTrustGetConfig(
+    _Out_ LIX_RK_TRUST_CONFIG *Cfg
+    );
+
+void
+IntLixRkTrustSetConfig(
+    _In_ const LIX_RK_TRUST_CONFIG *Cfg
+    );
+
+//
 // 修改者信任标签的初始版本: 目前仅用于分类/统计, 不影响检测决策。
 //
 typedef enum _LIX_RK_MODIFIER_TRUST_STATE
@@ -261,6 +313,22 @@ typedef enum _LIX_RK_MODIFIER_TRUST_STATE
 INTSTATUS
 IntLixRkBaselineGetModifierInfoForDriver(
     _In_opt_ const KERNEL_DRIVER *Drv,
+    _Out_opt_ QWORD *ModifierId,
+    _Out_opt_ LIX_RK_MODIFIER_TRUST_STATE *TrustState,
+    _Out_opt_ BOOLEAN *HasTrustLinks
+    );
+
+//
+// Modifier attribution helpers (LIX_TASK_OBJECT -> ModifierId/TrustState).
+// This is primarily used for behavior-only events triggered from user space (tracefs/debugfs),
+// where the callsite resolves to vmlinux ("kernel") and module attribution would be too coarse.
+//
+struct _LIX_TASK_OBJECT;
+typedef struct _LIX_TASK_OBJECT LIX_TASK_OBJECT;
+
+INTSTATUS
+IntLixRkBaselineGetModifierInfoForTask(
+    _In_opt_ const LIX_TASK_OBJECT *Task,
     _Out_opt_ QWORD *ModifierId,
     _Out_opt_ LIX_RK_MODIFIER_TRUST_STATE *TrustState,
     _Out_opt_ BOOLEAN *HasTrustLinks

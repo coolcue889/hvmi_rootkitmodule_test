@@ -532,6 +532,12 @@ typedef enum _INTRO_NET_STATE
 /// @brief  Enable protection against modifications of interrupt objects from KPRCB's InterruptObject.
 #define INTRO_OPT_PROT_KM_INTERRUPT_OBJ     0x0004000000000000ull
 
+/// @brief  Enable Linux rootkit behavior events (detours + #introEventRootkitViolation generation).
+///
+/// When this flag is not set, Linux rootkit behavior detours are not installed/enabled, reducing VMEXIT overhead on
+/// process/trace related hot paths. (Linux only)
+#define INTRO_OPT_EVENT_ROOTKIT             0x0008000000000000ull
+
 /// Aggregates all the deep process inspection flags.
 #define INTRO_OPT_PROT_DPI                  (INTRO_OPT_PROT_DPI_DEBUG       | \
                                             INTRO_OPT_PROT_DPI_STACK_PIVOT  | \
@@ -2270,6 +2276,141 @@ typedef struct _ROOTKIT_OBJECT_INFO
 } ROOTKIT_OBJECT_INFO;
 
 
+//
+// Rootkit unified structured evidence (P0-1).
+//  - This is a versioned, structured replacement for overloading ChangeSummary/Description parsing.
+//  - It is designed to cover cross-view, anchor/integrity and behavior alerts with a single schema.
+//
+
+#define ROOTKIT_EVIDENCE_VERSION  0x00010000u
+
+typedef enum _ROOTKIT_EVIDENCE_CLASS
+{
+    rkEvidenceClassUnknown  = 0,
+    rkEvidenceClassCrossView,
+    rkEvidenceClassAnchor,
+    rkEvidenceClassBehavior,
+} ROOTKIT_EVIDENCE_CLASS;
+
+typedef enum _ROOTKIT_EVIDENCE_VALID_FLAGS
+{
+    rkEvidenceValidNone     = 0,
+    rkEvidenceValidCrossView= 1u << 0,
+    rkEvidenceValidAnchor   = 1u << 1,
+    rkEvidenceValidBehavior = 1u << 2,
+} ROOTKIT_EVIDENCE_VALID_FLAGS;
+
+typedef enum _ROOTKIT_EVIDENCE_TRIGGER_FLAGS
+{
+    rkTriggerNone       = 0,
+    rkTriggerPeriodic   = 1u << 0,   ///< Triggered by periodic timer tick.
+    rkTriggerRequested  = 1u << 1,   ///< Triggered by a deferred request (pending flag).
+    rkTriggerEptWrite   = 1u << 2,   ///< Triggered by EPT WRITE monitoring.
+    rkTriggerMsrWrite   = 1u << 3,   ///< Triggered by MSR write monitoring (ex: IA32_LSTAR).
+    rkTriggerDetour     = 1u << 4,   ///< Triggered by a detour/behavior hook (commit_creds, etc).
+    rkTriggerEptExec    = 1u << 5,   ///< Triggered by EPT EXEC monitoring (rare, evidence mode).
+} ROOTKIT_EVIDENCE_TRIGGER_FLAGS;
+
+typedef enum _ROOTKIT_CV_DEGRADE_REASON
+{
+    rkCvDegradeNone             = 0,
+    rkCvDegradeNotSupported     = 1u << 0,   ///< Guest/arch not supported for the requested CV.
+    rkCvDegradeMissingOffsets   = 1u << 1,   ///< CAMI offsets missing.
+    rkCvDegradeMissingSymbols   = 1u << 2,   ///< Required symbols could not be resolved.
+    rkCvDegradeWarmup           = 1u << 3,   ///< CV skipped/degraded due to warm-up window.
+    rkCvDegradePartialLogical   = 1u << 4,   ///< Logical view incomplete.
+    rkCvDegradePartialPhysical  = 1u << 5,   ///< Physical view incomplete.
+} ROOTKIT_CV_DEGRADE_REASON;
+
+typedef struct _ROOTKIT_CROSSVIEW_EVIDENCE
+{
+    DWORD   CvId;           ///< Paper/implementation CV id (ex: 1, 4, 7).
+    DWORD   ViewMask;       ///< bit0=A(logical), bit1=B(physical), bit2=C(aux), semantics depend on CvId.
+
+    DWORD   ViewCountA;     ///< View A item count.
+    DWORD   ViewCountB;     ///< View B item count.
+    DWORD   ViewCountC;     ///< View C item count (0 if unused).
+
+    DWORD   DiffCountBA;    ///< |(B ∪ C) \\ A| (candidates hidden / physical-only).
+    DWORD   DiffCountAB;    ///< |A \\ (B ∪ C)| (desync / logical-only).
+
+    DWORD   SuppressedCount;///< Findings suppressed/throttled for noise control.
+    DWORD   DegradeReason;  ///< ROOTKIT_CV_DEGRADE_REASON mask.
+
+    QWORD   ScopeObject;    ///< Optional: key object (task/module/sock/cred) the scan was scoped to.
+} ROOTKIT_CROSSVIEW_EVIDENCE;
+
+typedef enum _ROOTKIT_ANCHOR_VALUE_TYPE
+{
+    rkAnchorValueUnknown = 0,
+    rkAnchorValueQword   = 1,
+    rkAnchorValueCrc32   = 2,
+} ROOTKIT_ANCHOR_VALUE_TYPE;
+
+typedef enum _ROOTKIT_HASH_TYPE
+{
+    rkHashTypeUnknown = 0,
+    rkHashTypeCrc32   = 1,
+} ROOTKIT_HASH_TYPE;
+
+typedef struct _ROOTKIT_ANCHOR_EVIDENCE
+{
+    DWORD   ValueType;      ///< ROOTKIT_ANCHOR_VALUE_TYPE
+    DWORD   HashType;       ///< ROOTKIT_HASH_TYPE (if ValueType == rkAnchorValueCrc32)
+    DWORD   HashSize;       ///< Bytes hashed (0 if unknown / not applicable)
+    DWORD   Reserved;
+
+    QWORD   ObjectGva;      ///< Best-effort anchor object address (fops/seq_ops/sys_call_table/etc), 0 if unknown.
+
+    QWORD   BaselineValue;  ///< Baseline value/hash (hash stored in low 32 bits).
+    QWORD   CurrentValue;   ///< Current value/hash  (hash stored in low 32 bits).
+} ROOTKIT_ANCHOR_EVIDENCE;
+
+typedef enum _ROOTKIT_BEHAVIOR_OP
+{
+    rkBehaviorUnknown           = 0,
+    rkBehaviorCr0Wp             = 1,
+    rkBehaviorCommitCreds       = 2,
+    rkBehaviorKsymLookup        = 3,
+    rkBehaviorNfRegisterHook    = 4,
+    rkBehaviorNfUnregisterHook  = 5,
+    rkBehaviorTracePatch        = 6,
+    rkBehaviorTraceRegister     = 7,
+    rkBehaviorTraceUnregister   = 8,
+    rkBehaviorBpfSyscall        = 9,
+    rkBehaviorInlineHookExec    = 10,
+} ROOTKIT_BEHAVIOR_OP;
+
+typedef struct _ROOTKIT_BEHAVIOR_EVIDENCE
+{
+    DWORD   Operation;       ///< ROOTKIT_BEHAVIOR_OP
+    DWORD   Reserved;
+
+    QWORD   CallerRip;       ///< Best-effort callsite (0 if unknown).
+    QWORD   CallerModuleBase;///< Best-effort module base (0 if unknown).
+
+    QWORD   Arg0;            ///< Operation-specific argument.
+    QWORD   Arg1;            ///< Operation-specific argument.
+    QWORD   Arg2;            ///< Operation-specific argument.
+    QWORD   Arg3;            ///< Operation-specific argument.
+} ROOTKIT_BEHAVIOR_EVIDENCE;
+
+typedef struct _ROOTKIT_EVIDENCE
+{
+    DWORD   Version;         ///< ROOTKIT_EVIDENCE_VERSION
+    DWORD   Class;           ///< ROOTKIT_EVIDENCE_CLASS
+    DWORD   ValidFlags;      ///< ROOTKIT_EVIDENCE_VALID_FLAGS mask
+    DWORD   TriggerFlags;    ///< ROOTKIT_EVIDENCE_TRIGGER_FLAGS mask
+
+    QWORD   GuestTick;       ///< Best-effort correlation tick (gGuest.TimerCalls or 0 if unavailable).
+    QWORD   CorrelationId;   ///< Optional correlation id; if unused, equals GuestTick.
+
+    ROOTKIT_CROSSVIEW_EVIDENCE    CrossView;
+    ROOTKIT_ANCHOR_EVIDENCE       Anchor;
+    ROOTKIT_BEHAVIOR_EVIDENCE     Behavior;
+} ROOTKIT_EVIDENCE;
+
+
 typedef struct _EVENT_ROOTKIT_VIOLATION
 {
     INTRO_VIOLATION_HEADER  Header;     ///< 通用 alert 头，MitreID 填 idRootkit
@@ -2302,6 +2443,9 @@ typedef struct _EVENT_ROOTKIT_VIOLATION
     QWORD                   ModifierId;         ///< 触发方的修改者 Id（如有）
     DWORD                   ModifierTrust;      ///< 触发方的信任状态（内核/Benign/Monitored/Suspect 等）
     CHAR                    ModifierName[32];   ///< 触发方名称（如有）
+
+    // 统一结构化证据字段（覆盖交叉视图/锚点/行为）。
+    ROOTKIT_EVIDENCE         Evidence;
 } EVENT_ROOTKIT_VIOLATION, *PEVENT_ROOTKIT_VIOLATION;
 
 

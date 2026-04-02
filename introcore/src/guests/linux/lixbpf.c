@@ -21,8 +21,9 @@ IntLixBpfSyscallHandle(
 /// @brief Detour handler for __x64_sys_bpf / sys_bpf.
 ///
 /// Guest-side detour passes:
-///  - R8  = int cmd;
-///  - R9  = union bpf_attr *attr;
+///  - R8  = current task GVA (preferred path) or int cmd (legacy path);
+///  - R9  = int cmd or union bpf_attr *attr;
+///  - R10 = union bpf_attr *attr when current task GVA is provided;
 /// Introcore uses the current RIP as CallerRip in order to provide
 /// some context if needed. The heavy lifting (scoring / alerts) is
 /// delegated to the rootkit module.
@@ -30,15 +31,30 @@ IntLixBpfSyscallHandle(
 {
     UNREFERENCED_PARAMETER(Detour);
 
-    // 暂时只做最小化采样，先验证 detour 稳定性；后续再启用具体逻辑。
     if (IntLixRootkitIsInitialized())
     {
         LIX_TASK_OBJECT *pTask = IntLixTaskGetCurrent(IG_CURRENT_VCPU);
-        const DWORD cmd      = (DWORD)gVcpu->Regs.R8;
-        const QWORD attrGva  = gVcpu->Regs.R9;
+        DWORD cmd = 0;
+        QWORD attrGva = 0;
         const QWORD callerRip = gVcpu->Regs.Rip;
+        const QWORD currentTaskGva = gVcpu->Regs.R8;
 
-        // 仅在任务存在且非内核线程时上报，避免空指针或早期初始化阶段的风险。
+        if (IS_KERNEL_POINTER_LIX(currentTaskGva))
+        {
+            cmd = (DWORD)gVcpu->Regs.R9;
+            attrGva = gVcpu->Regs.R10;
+
+            if (NULL == pTask)
+            {
+                pTask = IntLixTaskFindByGva(currentTaskGva);
+            }
+        }
+        else
+        {
+            cmd = (DWORD)gVcpu->Regs.R8;
+            attrGva = gVcpu->Regs.R9;
+        }
+
         if (pTask != NULL && !pTask->KernelMode && 0 != pTask->Pid)
         {
             IntLixRootkitOnBpfSyscall(pTask, cmd, attrGva, callerRip);

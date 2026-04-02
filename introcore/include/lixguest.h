@@ -564,6 +564,7 @@ typedef enum _LIX_ACTIVE_PATCH_TYPE
 typedef struct _LIX_ACTIVE_PATCH
 {
     QWORD       Gva;                ///< The start of the region which follows to be patched.
+    QWORD       Gpa;                ///< The physical address that corresponds to #Gva (SystemCr3 translation).
     WORD        Length;             ///< The patch length.
     BYTE        Data[32];           ///< The replacement data which follows to be written.
 

@@ -5,6 +5,7 @@
 #include "lixkernel.h"
 #include "decoder.h"
 #include "hook.h"
+#include "lixeptopt.h"
 #include "lixvdso.h"
 #include "alerts.h"
 #include "lixksym.h"
@@ -43,6 +44,15 @@ static BYTE gOriginalNativeSwapgs[0x10] = {0};
 ///
 /// @brief Variable marking whether the "native_swapgs" function was detoured or not.
 static BOOLEAN gNativeSwapgsHooked = FALSE;
+
+enum
+{
+    LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_WRITE = 3U,
+    LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_READ = 4U,
+    LIX_KERNEL_EPT_OPT_SOURCE_HOT_WRITE    = 2U,
+    LIX_KERNEL_EPT_OPT_SOURCE_HOT_READ     = 3U,
+    LIX_KERNEL_EPT_OPT_MODE_DEFERRED_VERIFY = 2U,
+};
 
 
 ///
@@ -459,6 +469,12 @@ IntLixKernelHandleRead(
         if (IN_RANGE_LEN(gva, pActivePatch->Gva, pActivePatch->Length))
         {
             *Action = introGuestAllowed;
+            IntLixEptOptRequestOpenBestEffort(Address,
+                                              IG_EPT_HOOK_READ,
+                                              0U,
+                                              LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_READ,
+                                              LIX_KERNEL_EPT_OPT_SOURCE_HOT_READ,
+                                              "LIX-KRN");
 
             return INT_STATUS_SUCCESS;
         }
@@ -489,6 +505,12 @@ IntLixKernelHandleRead(
         if (gva + size - ksymStart <= 5)
         {
             *Action = introGuestAllowed;
+            IntLixEptOptRequestOpenBestEffort(Address,
+                                              IG_EPT_HOOK_READ,
+                                              0U,
+                                              LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_READ,
+                                              LIX_KERNEL_EPT_OPT_SOURCE_HOT_READ,
+                                              "LIX-KRN");
 
             return INT_STATUS_SUCCESS;
         }
@@ -585,6 +607,16 @@ IntLixKernelHandleRead(
 
     IntPolicyCoreForceBetaIfNeeded(pDriver->ProtectionFlag, Action);
 
+    if (*Action == introGuestAllowed)
+    {
+        IntLixEptOptRequestOpenBestEffort(Address,
+                                          IG_EPT_HOOK_READ,
+                                          0U,
+                                          LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_READ,
+                                          LIX_KERNEL_EPT_OPT_SOURCE_HOT_READ,
+                                          "LIX-KRN");
+    }
+
     return INT_STATUS_SUCCESS;
 }
 
@@ -633,20 +665,24 @@ IntLixHookKernelRead(
         }
 
         DWORD size = (DWORD)(gLixGuest->Layout.CodeEnd - crtGva < PAGE_SIZE ? gLixGuest->Layout.CodeEnd - crtGva : PAGE_SIZE);
-        status = IntHookObjectHookRegion(pDriver->Lix.HookObjectRead,
-                                         0,
-                                         crtGva,
-                                         size,
-                                         IG_EPT_HOOK_READ,
-                                         IntLixKernelHandleRead,
-                                         gGuest.KernelDriver,
-                                         0,
-                                         NULL);
+        status = IntHookObjectHookRegionEptOpt(pDriver->Lix.HookObjectRead,
+                                               0,
+                                               crtGva,
+                                               size,
+                                               IG_EPT_HOOK_READ,
+                                               IntLixKernelHandleRead,
+                                               gGuest.KernelDriver,
+                                               0,
+                                               LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_READ,
+                                               LIX_KERNEL_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                               NULL);
         if (!INT_SUCCESS(status))
         {
             ERROR("[ERROR] IntHookObjectHookRegion failed for region 0x%016llx - 0x%016llx: 0x%08x\n",
                   crtGva, crtGva + PAGE_SIZE, status);
+            continue;
         }
+
     }
 
     pDriver->ProtectionFlag |= INTRO_OPT_PROT_KM_LX_TEXT_READS;
@@ -691,47 +727,51 @@ IntLixHookKernelWrite(
         }
     }
 
-    status = IntHookObjectHookRegion(pDriver->HookObject,
-                                     0,
-                                     gLixGuest->Layout.CodeStart,
-                                     (DWORD)(gLixGuest->Layout.CodeEnd - gLixGuest->Layout.CodeStart),
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixDrvHandleWrite,
-                                     gGuest.KernelDriver,
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(pDriver->HookObject,
+                                           0,
+                                           gLixGuest->Layout.CodeStart,
+                                           (DWORD)(gLixGuest->Layout.CodeEnd - gLixGuest->Layout.CodeStart),
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixDrvHandleWrite,
+                                           gGuest.KernelDriver,
+                                           0,
+                                           LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                           LIX_KERNEL_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectHookRegion failed for region 0x%016llx - 0x%016llx: 0x%08x\n",
               gLixGuest->Layout.CodeStart, gLixGuest->Layout.CodeEnd, status);
     }
-
-    status = IntHookObjectHookRegion(pDriver->HookObject,
-                                     0,
-                                     gLixGuest->Layout.RoDataStart,
-                                     (DWORD)(gLixGuest->Layout.RoDataEnd - gLixGuest->Layout.RoDataStart),
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixDrvHandleWrite,
-                                     gGuest.KernelDriver,
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(pDriver->HookObject,
+                                           0,
+                                           gLixGuest->Layout.RoDataStart,
+                                           (DWORD)(gLixGuest->Layout.RoDataEnd - gLixGuest->Layout.RoDataStart),
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixDrvHandleWrite,
+                                           gGuest.KernelDriver,
+                                           0,
+                                           LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                           LIX_KERNEL_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectHookRegion failed for region 0x%016llx - 0x%016llx: 0x%08x\n",
               gLixGuest->Layout.RoDataStart, gLixGuest->Layout.RoDataEnd, status);
     }
-
     if (gLixGuest->Layout.ExTableStart)
     {
-        status = IntHookObjectHookRegion(pDriver->HookObject,
-                                         0,
-                                         gLixGuest->Layout.ExTableStart,
-                                         (DWORD)(gLixGuest->Layout.ExTableEnd - gLixGuest->Layout.ExTableStart),
-                                         IG_EPT_HOOK_WRITE,
-                                         IntLixDrvHandleWrite,
-                                         gGuest.KernelDriver,
-                                         0,
-                                         NULL);
+        status = IntHookObjectHookRegionEptOpt(pDriver->HookObject,
+                                               0,
+                                               gLixGuest->Layout.ExTableStart,
+                                               (DWORD)(gLixGuest->Layout.ExTableEnd - gLixGuest->Layout.ExTableStart),
+                                               IG_EPT_HOOK_WRITE,
+                                               IntLixDrvHandleWrite,
+                                               gGuest.KernelDriver,
+                                               0,
+                                               LIX_KERNEL_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                               LIX_KERNEL_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                               NULL);
         if (!INT_SUCCESS(status))
         {
             ERROR("[ERROR] IntHookObjectHookRegion failed for region 0x%016llx - 0x%016llx : 0x%08x\n",
@@ -830,7 +870,13 @@ IntLixUnhookKernelWrite(
         return;
     }
 
-    IntHookObjectDestroy((HOOK_OBJECT_DESCRIPTOR **)&pDriver->HookObject, 0);
+    INTSTATUS status = IntHookObjectDestroy((HOOK_OBJECT_DESCRIPTOR **)&pDriver->HookObject, 0);
+    if (!INT_SUCCESS(status))
+    {
+        ERROR("[ERROR] IntHookObjectDestroy failed for kernel write hooks: 0x%08x\n", status);
+        return;
+    }
+
 }
 
 
@@ -858,7 +904,13 @@ IntLixUnhookKernelRead(
         return;
     }
 
-    IntHookObjectDestroy((HOOK_OBJECT_DESCRIPTOR **)&pDriver->Lix.HookObjectRead, 0);
+    INTSTATUS status = IntHookObjectDestroy((HOOK_OBJECT_DESCRIPTOR **)&pDriver->Lix.HookObjectRead, 0);
+    if (!INT_SUCCESS(status))
+    {
+        ERROR("[ERROR] IntHookObjectDestroy failed for kernel read hooks: 0x%08x\n", status);
+        return;
+    }
+
 }
 
 

@@ -38,6 +38,7 @@ typedef struct _LIX_RK_MONITOR_PROFILE_STATUS
     DWORD CvProcIntervalSec;
     DWORD CvProcfsIntervalSec;
     DWORD CvSocketIntervalSec;
+    DWORD CvSocketTasksPerBatch;
     DWORD CvModuleIntervalSec;
     DWORD CvLsmIntervalSec;
     DWORD CvGhostIntervalSec;
@@ -93,6 +94,21 @@ IntLixRootkitIsViewsEnabled(
     );
 
 //
+// CV-7 socket cross-view control (safety toggle).
+//
+// CV-7 can be expensive/unstable on some guests; allow disabling it at runtime.
+//
+void
+IntLixRootkitSetSocketCvEnabled(
+    _In_ BOOLEAN Enabled
+    );
+
+BOOLEAN
+IntLixRootkitIsSocketCvEnabled(
+    void
+    );
+
+//
 // Monitoring profile control/query.
 //
 // When auto is enabled, the profile is periodically derived from the current modifier trust states
@@ -137,46 +153,55 @@ IntLixRootkitGetMonitorProfileStatus(
 //
 void
 IntLixRootkitRequestProcessCrossView(
-    void
+    _In_ DWORD TriggerFlags
     );
 
 // CV‑4 (module visibility) cross-view scheduling.
 void
 IntLixRootkitRequestModuleCrossView(
-    void
+    _In_ DWORD TriggerFlags
     );
 
 // CV‑7 (socket visibility) cross-view scheduling.
 void
 IntLixRootkitRequestSocketCrossView(
-    void
+    _In_ DWORD TriggerFlags
+    );
+
+void
+IntLixRootkitRequestSocketTruthSnapshot(
+    _In_ DWORD TriggerFlags
     );
 
 void
 IntLixRootkitRequestKernelGhostCrossView(
-    void
+    _In_ DWORD TriggerFlags
     );
 
 // Scoped cross-view scheduling (Scope == NULL => keep default full-scan behavior).
 // Scope contents are copied; the caller does not need to keep it alive.
 void
 IntLixRootkitRequestProcessCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
     );
 
 void
 IntLixRootkitRequestModuleCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
     );
 
 void
 IntLixRootkitRequestSocketCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
     );
 
 void
 IntLixRootkitRequestKernelGhostCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
     );
 
 // Notified when lixcred detects a credential integrity violation for a task
@@ -248,6 +273,7 @@ IntLixRootkitOnTracePatch(
     _In_opt_ const KERNEL_DRIVER *OriginatorDrv,
     _In_ QWORD PatchGva,
     _In_ WORD PatchLength,
+    _In_ QWORD CallerRip,
     _In_ BOOLEAN IsFtrace
     );
 

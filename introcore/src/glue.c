@@ -4,6 +4,7 @@
  */
 #include "glue.h"
 #include "alert_exceptions.h"
+#include "introcrt.h"
 
 ///
 /// @brief  If defined, the MTRRs will be checked for every mapping
@@ -678,6 +679,59 @@ IntSetEPTPageProtection(
     )
 {
     return gIface.SetEPTPageProtection(gIntHandle, EptIndex, Gpa, Read, Write, Execute);
+}
+
+
+INTSTATUS
+IntEptOptRequestOpen(
+    _In_ DWORD EptIndex,
+    _In_ QWORD Gpa,
+    _In_ DWORD Access,
+    _In_ DWORD WindowMs,
+    _In_ DWORD Reason,
+    _In_ DWORD Family
+    )
+{
+    if (NULL == gIface.EptOptRequestOpen)
+    {
+        return INT_STATUS_OPERATION_NOT_IMPLEMENTED;
+    }
+
+    return gIface.EptOptRequestOpen(gIntHandle, EptIndex, Gpa, (IG_EPT_ACCESS)Access, WindowMs, Reason, Family);
+}
+
+INTSTATUS
+IntEptOptRegisterHookPage(
+    _In_ DWORD EptIndex,
+    _In_ QWORD Gpa,
+    _In_ DWORD Access,
+    _In_ DWORD Family,
+    _In_ DWORD Mode
+    )
+{
+    if (NULL == gIface.EptOptRegisterHookPage)
+    {
+        return INT_STATUS_OPERATION_NOT_IMPLEMENTED;
+    }
+
+    return gIface.EptOptRegisterHookPage(gIntHandle, EptIndex, Gpa, (IG_EPT_ACCESS)Access, Family, Mode);
+}
+
+INTSTATUS
+IntEptOptUnregisterHookPage(
+    _In_ DWORD EptIndex,
+    _In_ QWORD Gpa,
+    _In_ DWORD Access,
+    _In_ DWORD Family,
+    _In_ DWORD Mode
+    )
+{
+    if (NULL == gIface.EptOptUnregisterHookPage)
+    {
+        return INT_STATUS_OPERATION_NOT_IMPLEMENTED;
+    }
+
+    return gIface.EptOptUnregisterHookPage(gIntHandle, EptIndex, Gpa, (IG_EPT_ACCESS)Access, Family, Mode);
 }
 
 

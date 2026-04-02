@@ -10,6 +10,7 @@
 #include <introcore.h>
 #include <json/json.h>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <list>
 #include <unordered_map>
@@ -65,6 +66,85 @@ public:
 class HvmiSettings {
 
 public:
+	struct EptOptConfig {
+		bool telemetry{ false };
+		bool enable{ false };
+		bool dump{ false };
+
+		uint32_t openWindowMs{ 200 };
+			uint32_t cooldownMs{ 0 };
+
+			uint32_t hotGfnThreshold{ 20 };
+		uint32_t hotGfnEmergency{ 1000 };
+
+		uint32_t budgetMsPerTick{ 5 };
+		uint32_t maxItemsPerTick{ 32 };
+
+		uint32_t topK{ 20 };
+		uint32_t maxPages{ 8192 };
+		uint32_t slidingWindowMs{ 1000 };
+			uint32_t hotExecWindowMs{ 10 };
+			uint32_t hotWriteWindowMs{ 5 };
+		uint32_t hotReadWindowMs{ 10 };
+
+		bool autoOpenExec{ true };
+			bool autoOpenWrite{ true };
+		bool autoOpenRead{ false };
+
+		// Phase 2: optional semantic compensation path in daemon->introcore.
+		// Kept OFF by default to preserve current behavior until explicitly enabled.
+			bool        deferredVerifyEnable{ true };
+			uint32_t    deferredVerifyMinIntervalMs{ 0 };
+		std::string deferredVerifyCommand{ "!rk_bl_check" };
+		// Optional per-access command overrides; when empty, deferredVerifyCommand is used.
+		std::string deferredVerifyCommandRead{};
+		std::string deferredVerifyCommandWrite{};
+		std::string deferredVerifyCommandExec{};
+		// Optional source-tag command overrides (libbdvmi hot-page classes).
+		std::string deferredVerifyCommandUnknown{};
+		std::string deferredVerifyCommandHotRead{};
+		std::string deferredVerifyCommandHotWrite{};
+		std::string deferredVerifyCommandHotExec{};
+		// Lightweight policy matrix by source-tag.
+		// Allowed values: "off" | "deferred" | "force" (+ aliases: strict/one_shot/deferred_verify/periodic_only).
+		std::string deferredVerifyModeDefault{ "deferred" };
+		std::string deferredVerifyModeUnknown{};
+		std::string deferredVerifyModeHotRead{};
+			std::string deferredVerifyModeHotWrite{ "off" };
+			std::string deferredVerifyModeHotExec{ "off" };
+		// Access-aware routing: allow/deny deferred verify by access type.
+		bool deferredVerifyOnRead{ false };
+		bool deferredVerifyOnWrite{ true };
+		bool deferredVerifyOnExec{ true };
+		bool        deferredVerifyRunCrossView{ false };
+		// Optional per-access cross-view escalation (OR-ed with deferredVerifyRunCrossView).
+		bool deferredVerifyCrossViewOnRead{ false };
+		bool deferredVerifyCrossViewOnWrite{ false };
+		bool deferredVerifyCrossViewOnExec{ false };
+		std::string deferredVerifyCrossViewCommand{ "!rk_cv_run" };
+		std::string deferredVerifyCrossViewCommandUnknown{};
+		std::string deferredVerifyCrossViewCommandHotRead{};
+		std::string deferredVerifyCrossViewCommandHotWrite{};
+		std::string deferredVerifyCrossViewCommandHotExec{};
+
+		struct DeferredVerifyFamilyPolicy {
+			uint32_t    id{ 0 };
+			std::string mode{};
+			std::string command{};
+			std::string crossViewCommand{};
+			// Optional hard lifecycle command template (for mode apply/one-shot disable).
+			// Supported forms:
+			//   - "<enable_cmd>|<disable_cmd>"
+			//   - "<enable_cmd>=><disable_cmd>"
+			//   - "<cmd_with_{state}>"
+			//     where {state} expands to "enable"/"disable".
+			std::string lifecycleCommand{};
+		};
+
+		// Optional family-specific policy matrix loaded from JSON.
+		std::vector<DeferredVerifyFamilyPolicy> deferredVerifyFamilies{};
+	};
+
 	struct ViolationEvent {
 		INTRO_EVENT_TYPE type;
 		unsigned int     version{};
@@ -159,6 +239,7 @@ public:
 	bool                                                      internalFeedback_{ false };
 	bool                                                      useAltp2m_{ true };
 	bool                                                      disableQueryHeap_{ false };
+	EptOptConfig                                              eptOpt_{};
 
 private:
 	size_t      hash_{ 0 };

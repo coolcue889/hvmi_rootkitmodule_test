@@ -72,6 +72,9 @@ typedef struct _HOOK_HEADER
     /// @brief The parent hook. For a GPA hook, for example, a GVA hook or a PagedHook will be the parent hook.
     void                *ParentHook;
     void                *Context;       ///< User-defined data that will be supplied to the callback.
+
+    DWORD               EptOptFamily;   ///< Optional EPT optimization family tag (0 means unspecified).
+    DWORD               EptOptMode;     ///< Optional EPT optimization lifecycle mode (meaningful when family != 0).
 } HOOK_HEADER, *PHOOK_HEADER;
 
 

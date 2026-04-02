@@ -198,7 +198,6 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} \
 -shared \
 -fpic \
--Wl,-fpic \
 -Wl,--fatal-warnings \
 -Wl,--warn-common \
 -Wl,--no-undefined \

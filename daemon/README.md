@@ -43,6 +43,22 @@ The daemon needs two configuration files located under the `$CMAKE_INSTALL_PREFI
 - `settings.json` controls several behaviours, such as page cache limit, beta mode or ignored domains.
 - `policies/default.json` is the default policy which is initially applied to any domain hooked. This policy may may be overwritten if a file named `<uuid>.json` is present.
 
+## EPT optimization smoke check
+
+For EPT optimization runtime commands, you can use:
+
+```bash
+daemon/tools/ept_opt_smoke.sh <domain_uuid|/tmp/<domain_uuid>.fifo.in> [top_n] [--exercise]
+```
+
+This writes debug commands to the daemon FIFO and runs a quick validation sequence (`status`, `family_list`, `validate`).
+
+You can also generate a Linux-side family coverage audit report:
+
+```bash
+daemon/tools/ept_opt_family_audit.py --write /home/vmi/vmi/paper/ept_opt_family_coverage_audit.md
+```
+
 ## Security issues
 
 The sole purpose of this sub-project is to provide an example of how to integrate libintrocore. Therefore, no security issues are supported for this example.

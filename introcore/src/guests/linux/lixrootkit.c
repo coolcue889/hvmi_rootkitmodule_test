@@ -14,6 +14,7 @@
 #include "lixrk_baseline.h"
 #include "lixrk_views.h"
 #include "lixrk_detector.h"
+#include "lixrk_evidence.h"
 #include "lixfiles.h"
 #include "lixmodule.h"
 #include "hook.h"
@@ -32,6 +33,8 @@
 static BOOLEAN gLixRootkitInitialized = FALSE;
 // Whether to run periodic cross-view/behavior checks; default启用。
 static BOOLEAN gLixRkViewsEnabled     = TRUE;
+// CV-7 socket cross-view can be unstable on some guests; keep it disabled by default.
+static BOOLEAN gLixRkCvSocketEnabled  = FALSE;
 
 //
 // CR0.WP monitoring: detect write-protect disable windows (often used by rootkits to patch ro-data/text).
@@ -85,12 +88,17 @@ IntLixRootkitReportCr0WpOffEvent(
         pEvent->Header.Flags |= ALERT_FLAG_BETA;
     }
 
+    // CR0.WP disables kernel write-protect; treat as high-risk by default.
     pEvent->Header.Action  = introGuestNotAllowed;
     pEvent->Header.Reason  = introReasonNoException;
     pEvent->Header.MitreID = idRootkit;
 
     // Attach CPU context & current process for stable correlation on the daemon side.
     IntAlertFillCpuContext(TRUE, &pEvent->Header.CpuContext);
+    if (0 != CallerRip && pEvent->Header.CpuContext.Valid)
+    {
+        pEvent->Header.CpuContext.Rip = CallerRip;
+    }
     IntAlertFillLixCurrentProcess(&pEvent->Header.CurrentProcess);
 
     pEvent->EventType = rkEventOther;
@@ -133,6 +141,16 @@ IntLixRootkitReportCr0WpOffEvent(
     pEvent->ModifierId      = modId;
     pEvent->ModifierTrust   = (DWORD)trust;
     strlcpy(pEvent->ModifierName, drvName ? drvName : "unknown", sizeof(pEvent->ModifierName));
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerDetour);
+    pEvent->Evidence.Behavior.Operation        = rkBehaviorCr0Wp;
+    pEvent->Evidence.Behavior.CallerRip        = CallerRip;
+    pEvent->Evidence.Behavior.CallerModuleBase = (NULL != pDrv) ? pDrv->BaseVa : 0;
+    pEvent->Evidence.Behavior.Arg0             = OldValue;
+    pEvent->Evidence.Behavior.Arg1             = NewValue;
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -197,6 +215,7 @@ static DWORD gLixRkCrossViewIntervalSec   = 60u;
 static DWORD gLixRkCvProcIntervalSec      = 60u;
 static DWORD gLixRkCvProcfsIntervalSec    = 120u;
 static DWORD gLixRkCvSocketIntervalSec    = 180u;
+static DWORD gLixRkCvSocketTasksPerBatch  = 64u;
 static DWORD gLixRkCvModuleIntervalSec    = 120u;
 static DWORD gLixRkCvLsmIntervalSec       = 600u;
 static DWORD gLixRkCvGhostIntervalSec     = 600u;
@@ -211,6 +230,7 @@ typedef struct _LIX_RK_PROFILE_CFG
     DWORD   CvProcIntervalSec;
     DWORD   CvProcfsIntervalSec;
     DWORD   CvSocketIntervalSec;
+    DWORD   CvSocketTasksPerBatch;
     DWORD   CvModuleIntervalSec;
     DWORD   CvLsmIntervalSec;
     DWORD   CvGhostIntervalSec;
@@ -227,6 +247,7 @@ static const LIX_RK_PROFILE_CFG gLixRkProfileCfgs[] =
         .CvProcIntervalSec      = 120u,
         .CvProcfsIntervalSec    = 300u,
         .CvSocketIntervalSec    = 600u,
+        .CvSocketTasksPerBatch  = 32u,
         .CvModuleIntervalSec    = 300u,
         .CvLsmIntervalSec       = 3600u,
         .CvGhostIntervalSec     = 1800u,
@@ -240,6 +261,7 @@ static const LIX_RK_PROFILE_CFG gLixRkProfileCfgs[] =
         .CvProcIntervalSec      = 60u,
         .CvProcfsIntervalSec    = 120u,
         .CvSocketIntervalSec    = 180u,
+        .CvSocketTasksPerBatch  = 64u,
         .CvModuleIntervalSec    = 120u,
         .CvLsmIntervalSec       = 600u,
         .CvGhostIntervalSec     = 600u,
@@ -253,6 +275,7 @@ static const LIX_RK_PROFILE_CFG gLixRkProfileCfgs[] =
         .CvProcIntervalSec      = 15u,
         .CvProcfsIntervalSec    = 30u,
         .CvSocketIntervalSec    = 30u,
+        .CvSocketTasksPerBatch  = 128u,
         .CvModuleIntervalSec    = 30u,
         .CvLsmIntervalSec       = 60u,
         .CvGhostIntervalSec     = 60u,
@@ -362,6 +385,7 @@ IntLixRkApplyMonitorProfile(
     gLixRkCvProcIntervalSec      = cfg->CvProcIntervalSec;
     gLixRkCvProcfsIntervalSec    = cfg->CvProcfsIntervalSec;
     gLixRkCvSocketIntervalSec    = cfg->CvSocketIntervalSec;
+    gLixRkCvSocketTasksPerBatch  = cfg->CvSocketTasksPerBatch;
     gLixRkCvModuleIntervalSec    = cfg->CvModuleIntervalSec;
     gLixRkCvLsmIntervalSec       = cfg->CvLsmIntervalSec;
     gLixRkCvGhostIntervalSec     = cfg->CvGhostIntervalSec;
@@ -536,17 +560,26 @@ IntLixRkModulePhysPopulateView(
         dst->CoreBase = pMod->CoreBase;
         dst->CoreSize = pMod->CoreSize;
         dst->ModuleGva = pMod->ModuleGva;
-        strncpy(dst->Name, pMod->Name, sizeof(dst->Name) - 1);
-        dst->Name[sizeof(dst->Name) - 1] = '\0';
+        // strlcpy keeps the destination NUL-terminated without triggering gcc truncation warnings.
+        strlcpy(dst->Name, pMod->Name, sizeof(dst->Name));
     }
 }
 
 // 由 EPT WRITE 回调/行为视图等事件请求的“尽快运行一次交叉视图”的标志。
 // 注意：不同 CV 使用不同 pending，以避免语义混用（例如 module scope 误传给 process CV）。
-static volatile BOOLEAN gLixRkProcessCvPending     = FALSE;
-static volatile BOOLEAN gLixRkModuleCvPending      = FALSE;
-static volatile BOOLEAN gLixRkSocketCvPending      = FALSE;
-static volatile BOOLEAN gLixRkKernelGhostCvPending = FALSE;
+static volatile DWORD gLixRkProcessCvPendingTriggers     = 0;
+static volatile DWORD gLixRkModuleCvPendingTriggers      = 0;
+static volatile DWORD gLixRkSocketCvPendingTriggers      = 0;
+static volatile DWORD gLixRkSocketTruthPendingTriggers   = 0;
+static volatile DWORD gLixRkKernelGhostCvPendingTriggers = 0;
+
+// Correlation ids for deferred cross-view requests (best-effort, per-CV).
+// Set on the first request until the next periodic tick consumes the pending flags.
+static volatile QWORD gLixRkProcessCvCorrelationId     = 0;
+static volatile QWORD gLixRkModuleCvCorrelationId      = 0;
+static volatile QWORD gLixRkSocketCvCorrelationId      = 0;
+static volatile QWORD gLixRkSocketTruthCorrelationId   = 0;
+static volatile QWORD gLixRkKernelGhostCvCorrelationId = 0;
 
 // Optional scoped cross-view requests (copied at request time).
 static LIX_RK_SCAN_SCOPE gLixRkProcessCvScope;
@@ -562,13 +595,30 @@ typedef struct _LIX_RK_SCAN_STATE
 {
     LIX_TASK_ITER_CURSOR Cursor;
     BOOLEAN              WindowDone;
+
+    //
+    // P0-2: persist best-effort run context across paged scans.
+    //  - TriggerFlags/CorrelationId are set when starting a new window, and consumed when the window completes.
+    //  - Scope is also persisted so paged builders keep filtering consistently across timer ticks.
+    //
+    DWORD                TriggerFlags;
+    QWORD                CorrelationId;
+    BOOLEAN              ScopeValid;
+    LIX_RK_SCAN_SCOPE    Scope;
 } LIX_RK_SCAN_STATE;
 
-static LIX_RK_SCAN_STATE gLixRkProcScan = { { 0 }, FALSE };
-static LIX_RK_SCAN_STATE gLixRkSockScan = { { 0 }, FALSE };
-static LIX_RK_SCAN_STATE gLixRkCredScan = { { 0 }, FALSE };
+static LIX_RK_SCAN_STATE gLixRkProcScan = { 0 };
+static LIX_RK_SCAN_STATE gLixRkSockScan = { 0 };
+static LIX_RK_SCAN_STATE gLixRkCredScan = { 0 };
 // CV-9 模板滥用分批状态
-static LIX_RK_SCAN_STATE gLixRkCredTemplateScan = { { 0 }, FALSE };
+static LIX_RK_SCAN_STATE gLixRkCredTemplateScan = { 0 };
+
+// CV-1 process cross-view window state (logical snapshot + paged physical accumulation).
+static LIX_RK_PROCESS_VIEWS *gLixRkProcScanViews = NULL;
+
+// CV-7 socket cross-view/truth scan window state (paged physical view collection).
+static LIX_RK_SOCKET_VIEWS *gLixRkSockScanViews = NULL;
+static BOOLEAN gLixRkSockScanTruthMode = FALSE;
 
 //
 // 真实 /proc 视图: 由 getdents64 detour 解析得到的 PID 集合。
@@ -599,6 +649,7 @@ static LIX_RK_PROC_FD_CACHE_ENTRY gLixRkProcFdCache[LIX_RK_PROC_FD_CACHE_SIZE];
 
 #define LIX_RK_PROC_DIR_READ_CAP     4096u   ///< 单次解析的 dirent64 缓冲区上限
 #define LIX_RK_REAL_PROC_STALE_SEC   5u      ///< 若超过该时间未更新, 视为陈旧
+#define LIX_RK_REAL_PROC_RESET_SEC   1u      ///< 跨窗口 reset: 超过该时间间隔认为是新的 /proc 枚举会话
 
 //
 // 进程视图 warm‑up: 在 rootkit 子系统启用时, 尽量让 Introcore 的内部进程缓存
@@ -713,6 +764,7 @@ IntLixRootkitProcFdCacheLookup(
     }
 
     const QWORD now = gGuest.TimerCalls;
+    const QWORD ttlTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_PROC_FD_CACHE_TTL_SEC;
 
     for (DWORD i = 0; i < LIX_RK_PROC_FD_CACHE_SIZE; i++)
     {
@@ -725,7 +777,7 @@ IntLixRootkitProcFdCacheLookup(
 
         if (e->TaskGva == Task->Gva && e->Fd == Fd)
         {
-            if (now - e->LastTick > (QWORD)LIX_RK_PROC_FD_CACHE_TTL_SEC)
+            if (now - e->LastTick > ttlTicks)
             {
                 e->Valid = FALSE;
                 return FALSE;
@@ -883,7 +935,17 @@ IntLixRootkitParseDirent64Buffer(
         return;
     }
 
-    IntLixRootkitRealProcViewReset();
+    const QWORD now = gGuest.TimerCalls;
+    const QWORD resetTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_REAL_PROC_RESET_SEC;
+    if (!gLixRkRealProcView.Valid ||
+        (0 != gLixRkRealProcView.LastRefreshTick &&
+         (now - gLixRkRealProcView.LastRefreshTick) > resetTicks))
+    {
+        // Start a new best-effort snapshot window.
+        gLixRkRealProcView.Valid = TRUE;
+        gLixRkRealProcView.Count = 0;
+    }
+    gLixRkRealProcView.LastRefreshTick = now;
 
     DWORD pos = 0;
     while (pos + 19u <= readLen)
@@ -1282,6 +1344,8 @@ typedef struct _LIX_RK_BPF_VIEW_ENTRY
     QWORD   FirstTick;        // 首次观察到敏感 BPF 命令的时间
     QWORD   WindowStartTick;  // 当前频率窗口起点
     QWORD   LastTick;         // 最近一次调用时间
+    QWORD   LastAlertTick;    // 最近一次产生告警的时间 (节流)
+    DWORD   LastAlertCmd;     // 最近一次告警的命令 (调试/聚合用)
     DWORD   TotalSensitive;   // 敏感 BPF 命令累计次数
     DWORD   WindowSensitive;  // 当前窗口内敏感命令次数
     BOOLEAN Valid;
@@ -1289,8 +1353,16 @@ typedef struct _LIX_RK_BPF_VIEW_ENTRY
 
 #define LIX_RK_MAX_BPF_VIEW_ENTRIES   128u
 #define LIX_RK_BPF_WINDOW_SEC         5u
+#define LIX_RK_BPF_ALERT_THROTTLE_SEC 30u
 
 static LIX_RK_BPF_VIEW_ENTRY gLixRkBpfView[LIX_RK_MAX_BPF_VIEW_ENTRIES];
+
+// Forward declaration (defined later in this file).
+static __forceinline BOOLEAN
+IntLixRkStrStartsWithI(
+    _In_opt_z_ const char *Str,
+    _In_opt_z_ const char *Prefix
+    );
 
 static LIX_RK_BPF_VIEW_ENTRY *
 IntLixRkBpfViewGetEntry(
@@ -1347,6 +1419,45 @@ IntLixRkBpfViewGetEntry(
     ne->WindowSensitive = 0;
 
     return ne;
+}
+
+static __forceinline BOOLEAN
+IntLixRkIsSystemdPid1(
+    _In_opt_ const LIX_TASK_OBJECT *Task
+    )
+{
+    if (NULL == Task)
+    {
+        return FALSE;
+    }
+
+    // systemd as PID 1 legitimately uses eBPF on modern kernels (cgroup-bpf).
+    if (Task->Pid != 1)
+    {
+        return FALSE;
+    }
+
+    {
+        char commBuf[LIX_COMM_SIZE + 1];
+        SIZE_T commLen = strnlen(Task->Comm, LIX_COMM_SIZE);
+        memcpy(commBuf, Task->Comm, commLen);
+        commBuf[commLen] = '\0';
+        if ('\0' != commBuf[0] && 0 == strcmp(commBuf, "systemd"))
+        {
+            return TRUE;
+        }
+    }
+
+    if (NULL != Task->ProcName && 0 != Task->ProcNameLength)
+    {
+        if (IntLixRkStrStartsWithI(Task->ProcName, "/lib/systemd/systemd") ||
+            IntLixRkStrStartsWithI(Task->ProcName, "/usr/lib/systemd/systemd"))
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
 }
 
 
@@ -1907,6 +2018,8 @@ _skip_new:
 
     // 信任统计：对实际告警类提权事件，累加到 modifier 的滑窗中。
     IntLixRkTrustUpdate(modId, lixRkTrustEventCredEscalation);
+    // Refresh trust after the update so the emitted event reflects the current trust state.
+    (void)IntLixRkBaselineGetModifierInfoForDriver(pDrv, &modId, &trust, &hasLinks);
 
     EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
     memzero(pEvent, sizeof(*pEvent));
@@ -1930,6 +2043,10 @@ _skip_new:
 
     // 补充当前 CPU 上下文, 便于在 daemon 侧查看触发指令与寄存器。
     IntAlertFillCpuContext(TRUE, &pEvent->Header.CpuContext);
+    if (0 != CallerRip && pEvent->Header.CpuContext.Valid)
+    {
+        pEvent->Header.CpuContext.Rip = CallerRip;
+    }
 
     // 该事件来源于当前 task，上报时补齐 Header.CurrentProcess，便于 daemon 聚合/展示。
     IntAlertFillLixProcess(pTask, &pEvent->Header.CurrentProcess);
@@ -1967,15 +2084,15 @@ _skip_new:
 
     // 简单描述，方便在 daemon 侧直接打印。这里附带 CallerRip, 以及 Originator 模块的
     // 名称 (如有) 便于人工分析。
+    // Keep the description bounded for -Wformat-truncation: cap printable strings.
+    // Keep the description bounded for -Wformat-truncation: cap printable strings and prefer semantic fields.
     snprintf(pEvent->Description, sizeof(pEvent->Description),
-             "cred_pred=ALERT sem=nonroot->root pid=%d proc='%s' task=0x%016llx "
-             "oldCred=0x%016llx newCred=0x%016llx callerRip=0x%016llx originModule='%s' "
-             "ctx_expected=%u ctx_tag='%s' stolenTokens=%u commit_hist=%u sig_mask=0x%08x bl_ver=%llu",
+             "cred=ALERT pid=%d proc='%.15s' uid:%u->%u euid:%u->%u "
+             "rip=0x%016llx mod='%.15s' ctx=%u tag='%.15s' stolen=%u hist=%u sig=0x%08x bl=%llu",
              pTask->Pid,
              procName ? procName : "",
-             pTask->Gva,
-             OldCredGva,
-             NewCredGva,
+             oldView.uid, newView.uid,
+             oldView.euid, newView.euid,
              CallerRip,
              modName ? modName : "",
              ctxExpected ? 1u : 0u,
@@ -1985,14 +2102,34 @@ _skip_new:
              eventMask,
              IntLixRkBaselineGetVersion());
 
-    pEvent->ChangeSummary.OldValue = OldCredGva;
-    pEvent->ChangeSummary.NewValue = NewCredGva;
+    //
+    // Structured semantic summary:
+    // - OldValue packs (uid,euid)
+    // - NewValue packs (uid,euid)
+    // This allows the daemon-side behavior baseline to build a stable targetKey without parsing Description.
+    //
+    pEvent->ChangeSummary.OldValue = ((QWORD)oldView.uid & 0xffffffffull) |
+                                    (((QWORD)oldView.euid & 0xffffffffull) << 32);
+    pEvent->ChangeSummary.NewValue = ((QWORD)newView.uid & 0xffffffffull) |
+                                    (((QWORD)newView.euid & 0xffffffffull) << 32);
 
     // 附带基线/修改者信息，便于 daemon/UI 侧聚合/展示。
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
     pEvent->ModifierId      = modId;
     pEvent->ModifierTrust   = (DWORD)trust;
     strlcpy(pEvent->ModifierName, modName ? modName : "unknown", sizeof(pEvent->ModifierName));
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerDetour);
+    pEvent->Evidence.Behavior.Operation        = rkBehaviorCommitCreds;
+    pEvent->Evidence.Behavior.CallerRip        = CallerRip;
+    pEvent->Evidence.Behavior.CallerModuleBase = (NULL != pDrv) ? pDrv->BaseVa : 0;
+    pEvent->Evidence.Behavior.Arg0             = OldCredGva;
+    pEvent->Evidence.Behavior.Arg1             = NewCredGva;
+    pEvent->Evidence.Behavior.Arg2             = pEvent->ChangeSummary.OldValue; // (uid,euid) packed
+    pEvent->Evidence.Behavior.Arg3             = pEvent->ChangeSummary.NewValue; // (uid,euid) packed
 
     //
     // 对于已经通过所有过滤条件的异常提权, 额外输出一条简要调试日志, 替代之前
@@ -2157,6 +2294,30 @@ IntLixRootkitUninit(
         gLixRkCr0Hook = NULL;
     }
 
+    // Best-effort: ensure we don't leak a pending CV-7 scan window across uninit.
+    if (NULL != gLixRkProcScanViews)
+    {
+        IntLixRkFreeProcessViews(&gLixRkProcScanViews);
+    }
+    gLixRkProcScan.Cursor.Next = NULL;
+    gLixRkProcScan.WindowDone = FALSE;
+    gLixRkProcScan.TriggerFlags = 0;
+    gLixRkProcScan.CorrelationId = 0;
+    gLixRkProcScan.ScopeValid = FALSE;
+    memzero(&gLixRkProcScan.Scope, sizeof(gLixRkProcScan.Scope));
+
+    if (NULL != gLixRkSockScanViews)
+    {
+        IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+    }
+    gLixRkSockScanTruthMode = FALSE;
+    gLixRkSockScan.Cursor.Next = NULL;
+    gLixRkSockScan.WindowDone = FALSE;
+    gLixRkSockScan.TriggerFlags = 0;
+    gLixRkSockScan.CorrelationId = 0;
+    gLixRkSockScan.ScopeValid = FALSE;
+    memzero(&gLixRkSockScan.Scope, sizeof(gLixRkSockScan.Scope));
+
     IntLixRkModulePhysReset();
 
     gLixRootkitInitialized = FALSE;
@@ -2186,8 +2347,22 @@ IntLixRootkitSetViewsEnabled(
     // run a forced scan when re-enabled.
     if (!gLixRkViewsEnabled)
     {
-        gLixRkProcessCvPending     = FALSE;
-        gLixRkKernelGhostCvPending = FALSE;
+        gLixRkProcessCvPendingTriggers     = 0;
+        gLixRkModuleCvPendingTriggers      = 0;
+        gLixRkSocketCvPendingTriggers      = 0;
+        gLixRkKernelGhostCvPendingTriggers = 0;
+
+        if (NULL != gLixRkProcScanViews)
+        {
+            IntLixRkFreeProcessViews(&gLixRkProcScanViews);
+        }
+
+        gLixRkProcScan.Cursor.Next = NULL;
+        gLixRkProcScan.WindowDone = FALSE;
+        gLixRkProcScan.TriggerFlags = 0;
+        gLixRkProcScan.CorrelationId = 0;
+        gLixRkProcScan.ScopeValid = FALSE;
+        memzero(&gLixRkProcScan.Scope, sizeof(gLixRkProcScan.Scope));
     }
 }
 
@@ -2259,6 +2434,7 @@ IntLixRootkitGetMonitorProfileStatus(
     Status->CvProcIntervalSec      = gLixRkCvProcIntervalSec;
     Status->CvProcfsIntervalSec    = gLixRkCvProcfsIntervalSec;
     Status->CvSocketIntervalSec    = gLixRkCvSocketIntervalSec;
+    Status->CvSocketTasksPerBatch  = gLixRkCvSocketTasksPerBatch;
     Status->CvModuleIntervalSec    = gLixRkCvModuleIntervalSec;
     Status->CvLsmIntervalSec       = gLixRkCvLsmIntervalSec;
     Status->CvGhostIntervalSec     = gLixRkCvGhostIntervalSec;
@@ -2277,52 +2453,139 @@ IntLixRootkitIsViewsEnabled(
     return gLixRkViewsEnabled;
 }
 
-
 void
-IntLixRootkitRequestProcessCrossView(
+IntLixRootkitSetSocketCvEnabled(
+    _In_ BOOLEAN Enabled
+    )
+{
+    gLixRkCvSocketEnabled = Enabled ? TRUE : FALSE;
+
+    if (!gLixRkCvSocketEnabled)
+    {
+        gLixRkSocketCvPendingTriggers = 0;
+        gLixRkSocketCvCorrelationId = 0;
+        gLixRkSocketCvScopeValid = FALSE;
+        memzero(&gLixRkSocketCvScope, sizeof(gLixRkSocketCvScope));
+
+        if (NULL != gLixRkSockScanViews)
+        {
+            IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+            gLixRkSockScanTruthMode = FALSE;
+        }
+        gLixRkSockScan.Cursor.Next = NULL;
+        gLixRkSockScan.WindowDone = FALSE;
+    }
+    else
+    {
+        // When CV-7 is enabled, discard any pending “truth snapshot” requests.
+        gLixRkSocketTruthPendingTriggers = 0;
+        gLixRkSocketTruthCorrelationId = 0;
+
+        if (NULL != gLixRkSockScanViews)
+        {
+            IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+            gLixRkSockScanTruthMode = FALSE;
+        }
+        gLixRkSockScan.Cursor.Next = NULL;
+        gLixRkSockScan.WindowDone = FALSE;
+    }
+}
+
+BOOLEAN
+IntLixRootkitIsSocketCvEnabled(
     void
     )
 {
-    IntLixRootkitRequestProcessCrossViewScoped(NULL);
+    return gLixRkCvSocketEnabled;
+}
+
+
+void
+IntLixRootkitRequestProcessCrossView(
+    _In_ DWORD TriggerFlags
+    )
+{
+    IntLixRootkitRequestProcessCrossViewScoped(NULL, TriggerFlags);
 }
 
 
 void
 IntLixRootkitRequestModuleCrossView(
-    void
+    _In_ DWORD TriggerFlags
     )
 {
-    IntLixRootkitRequestModuleCrossViewScoped(NULL);
+    IntLixRootkitRequestModuleCrossViewScoped(NULL, TriggerFlags);
 }
 
 
 void
 IntLixRootkitRequestSocketCrossView(
-    void
+    _In_ DWORD TriggerFlags
     )
 {
-    IntLixRootkitRequestSocketCrossViewScoped(NULL);
+    IntLixRootkitRequestSocketCrossViewScoped(NULL, TriggerFlags);
 }
 
-
 void
-IntLixRootkitRequestKernelGhostCrossView(
-    void
-    )
-{
-    IntLixRootkitRequestKernelGhostCrossViewScoped(NULL);
-}
-
-
-void
-IntLixRootkitRequestProcessCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+IntLixRootkitRequestSocketTruthSnapshot(
+    _In_ DWORD TriggerFlags
     )
 {
     if (!gLixRootkitInitialized)
     {
         return;
     }
+
+    // If CV-7 is enabled, the normal socket cross-view already provides the physical FD set and summary.
+    if (gLixRkCvSocketEnabled)
+    {
+        return;
+    }
+
+    const QWORD now = gGuest.TimerCalls;
+
+    const DWORD newFlags =
+        rkTriggerRequested |
+        (TriggerFlags & (rkTriggerPeriodic | rkTriggerEptWrite | rkTriggerMsrWrite | rkTriggerDetour | rkTriggerEptExec));
+    const BOOLEAN firstRequest = (0 == gLixRkSocketTruthPendingTriggers);
+
+    gLixRkSocketTruthPendingTriggers |= newFlags;
+
+    if (firstRequest || 0 == gLixRkSocketTruthCorrelationId)
+    {
+        gLixRkSocketTruthCorrelationId = now;
+    }
+
+    if (firstRequest)
+    {
+        LOG("[LIX-RK] Truth request: view=socket_fd flags=0x%08x corr=%llu\n",
+            newFlags,
+            (unsigned long long)gLixRkSocketTruthCorrelationId);
+    }
+}
+
+
+void
+IntLixRootkitRequestKernelGhostCrossView(
+    _In_ DWORD TriggerFlags
+    )
+{
+    IntLixRootkitRequestKernelGhostCrossViewScoped(NULL, TriggerFlags);
+}
+
+
+void
+IntLixRootkitRequestProcessCrossViewScoped(
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
+    )
+{
+    if (!gLixRootkitInitialized)
+    {
+        return;
+    }
+
+    const QWORD now = gGuest.TimerCalls;
 
     // Only process scopes are accepted here; other scope types have dedicated request APIs.
     if (!IntLixRkScopeIsEmpty(Scope) && Scope->Type == lixRkScopeProcess)
@@ -2336,19 +2599,42 @@ IntLixRootkitRequestProcessCrossViewScoped(
         memzero(&gLixRkProcessCvScope, sizeof(gLixRkProcessCvScope));
     }
 
-    gLixRkProcessCvPending = TRUE;
+    const DWORD newFlags =
+        rkTriggerRequested |
+        (TriggerFlags & (rkTriggerPeriodic | rkTriggerEptWrite | rkTriggerMsrWrite | rkTriggerDetour | rkTriggerEptExec));
+    const BOOLEAN firstRequest = (0 == gLixRkProcessCvPendingTriggers);
+
+    gLixRkProcessCvPendingTriggers |= newFlags;
+
+    if (firstRequest || 0 == gLixRkProcessCvCorrelationId)
+    {
+        gLixRkProcessCvCorrelationId = now;
+    }
+
+    if (firstRequest)
+    {
+        LOG("[LIX-RK] CV request: cv=proc flags=0x%08x corr=%llu scope=%u pid=%u task=0x%016llx\n",
+            newFlags,
+            (unsigned long long)gLixRkProcessCvCorrelationId,
+            gLixRkProcessCvScopeValid ? (unsigned)gLixRkProcessCvScope.Type : 0u,
+            gLixRkProcessCvScopeValid ? gLixRkProcessCvScope.Process.Pid : 0u,
+            gLixRkProcessCvScopeValid ? gLixRkProcessCvScope.Process.TaskGva : 0ull);
+    }
 }
 
 
 void
 IntLixRootkitRequestModuleCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
     )
 {
     if (!gLixRootkitInitialized)
     {
         return;
     }
+
+    const QWORD now = gGuest.TimerCalls;
 
     if (!IntLixRkScopeIsEmpty(Scope) && Scope->Type == lixRkScopeModule)
     {
@@ -2361,13 +2647,34 @@ IntLixRootkitRequestModuleCrossViewScoped(
         memzero(&gLixRkModuleCvScope, sizeof(gLixRkModuleCvScope));
     }
 
-    gLixRkModuleCvPending = TRUE;
+    const DWORD newFlags =
+        rkTriggerRequested |
+        (TriggerFlags & (rkTriggerPeriodic | rkTriggerEptWrite | rkTriggerMsrWrite | rkTriggerDetour | rkTriggerEptExec));
+    const BOOLEAN firstRequest = (0 == gLixRkModuleCvPendingTriggers);
+
+    gLixRkModuleCvPendingTriggers |= newFlags;
+
+    if (firstRequest || 0 == gLixRkModuleCvCorrelationId)
+    {
+        gLixRkModuleCvCorrelationId = now;
+    }
+
+    if (firstRequest)
+    {
+        LOG("[LIX-RK] CV request: cv=module flags=0x%08x corr=%llu scope=%u core=0x%016llx gva=0x%016llx\n",
+            newFlags,
+            (unsigned long long)gLixRkModuleCvCorrelationId,
+            gLixRkModuleCvScopeValid ? (unsigned)gLixRkModuleCvScope.Type : 0u,
+            gLixRkModuleCvScopeValid ? gLixRkModuleCvScope.Module.CoreBase : 0ull,
+            gLixRkModuleCvScopeValid ? gLixRkModuleCvScope.Module.ModuleGva : 0ull);
+    }
 }
 
 
 void
 IntLixRootkitRequestSocketCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
     )
 {
     if (!gLixRootkitInitialized)
@@ -2375,7 +2682,20 @@ IntLixRootkitRequestSocketCrossViewScoped(
         return;
     }
 
-    if (!IntLixRkScopeIsEmpty(Scope) && Scope->Type == lixRkScopeSocket)
+    const QWORD now = gGuest.TimerCalls;
+
+    if (!gLixRkCvSocketEnabled)
+    {
+        // Avoid forcing cross-view ticks from socket-related events if CV-7 is disabled.
+        gLixRkSocketCvPendingTriggers = 0;
+        gLixRkSocketCvCorrelationId = 0;
+        gLixRkSocketCvScopeValid = FALSE;
+        memzero(&gLixRkSocketCvScope, sizeof(gLixRkSocketCvScope));
+        return;
+    }
+
+    if (!IntLixRkScopeIsEmpty(Scope) &&
+        (Scope->Type == lixRkScopeSocket || Scope->Type == lixRkScopeProcess))
     {
         gLixRkSocketCvScope = *Scope;
         gLixRkSocketCvScopeValid = TRUE;
@@ -2386,19 +2706,61 @@ IntLixRootkitRequestSocketCrossViewScoped(
         memzero(&gLixRkSocketCvScope, sizeof(gLixRkSocketCvScope));
     }
 
-    gLixRkSocketCvPending = TRUE;
+    const DWORD newFlags =
+        rkTriggerRequested |
+        (TriggerFlags & (rkTriggerPeriodic | rkTriggerEptWrite | rkTriggerMsrWrite | rkTriggerDetour | rkTriggerEptExec));
+    const BOOLEAN firstRequest = (0 == gLixRkSocketCvPendingTriggers);
+
+    gLixRkSocketCvPendingTriggers |= newFlags;
+
+    if (firstRequest || 0 == gLixRkSocketCvCorrelationId)
+    {
+        gLixRkSocketCvCorrelationId = now;
+    }
+
+    if (firstRequest)
+    {
+        QWORD sock = 0;
+        DWORD pid = 0;
+        QWORD task = 0;
+
+        if (gLixRkSocketCvScopeValid)
+        {
+            if (gLixRkSocketCvScope.Type == lixRkScopeSocket)
+            {
+                sock = gLixRkSocketCvScope.Socket.SockGva;
+                pid  = gLixRkSocketCvScope.Socket.Pid;
+            }
+            else if (gLixRkSocketCvScope.Type == lixRkScopeProcess)
+            {
+                pid  = gLixRkSocketCvScope.Process.Pid;
+                task = gLixRkSocketCvScope.Process.TaskGva;
+            }
+        }
+
+        LOG("[LIX-RK] CV request: cv=socket flags=0x%08x corr=%llu scope=%u sock=0x%016llx pid=%u task=0x%016llx\n",
+            newFlags,
+            (unsigned long long)gLixRkSocketCvCorrelationId,
+            gLixRkSocketCvScopeValid ? (unsigned)gLixRkSocketCvScope.Type : 0u,
+            sock,
+            pid,
+            task);
+    }
 }
 
 
 void
 IntLixRootkitRequestKernelGhostCrossViewScoped(
-    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope,
+    _In_ DWORD TriggerFlags
     )
 {
     if (!gLixRootkitInitialized)
     {
         return;
     }
+
+    const QWORD now = gGuest.TimerCalls;
 
     if (!IntLixRkScopeIsEmpty(Scope))
     {
@@ -2411,7 +2773,34 @@ IntLixRootkitRequestKernelGhostCrossViewScoped(
         memzero(&gLixRkKernelGhostCvScope, sizeof(gLixRkKernelGhostCvScope));
     }
 
-    gLixRkKernelGhostCvPending = TRUE;
+    const DWORD newFlags =
+        rkTriggerRequested |
+        (TriggerFlags & (rkTriggerPeriodic | rkTriggerEptWrite | rkTriggerMsrWrite | rkTriggerDetour | rkTriggerEptExec));
+    const BOOLEAN firstRequest = (0 == gLixRkKernelGhostCvPendingTriggers);
+
+    gLixRkKernelGhostCvPendingTriggers |= newFlags;
+
+    if (firstRequest || 0 == gLixRkKernelGhostCvCorrelationId)
+    {
+        gLixRkKernelGhostCvCorrelationId = now;
+    }
+
+    if (firstRequest)
+    {
+        const QWORD start = (gLixRkKernelGhostCvScopeValid && gLixRkKernelGhostCvScope.Type == lixRkScopeKernelVaRange)
+                            ? gLixRkKernelGhostCvScope.KernelVa.Start
+                            : 0ull;
+        const QWORD end = (gLixRkKernelGhostCvScopeValid && gLixRkKernelGhostCvScope.Type == lixRkScopeKernelVaRange)
+                          ? gLixRkKernelGhostCvScope.KernelVa.End
+                          : 0ull;
+
+        LOG("[LIX-RK] CV request: cv=ghost flags=0x%08x corr=%llu scope=%u range=[0x%016llx-0x%016llx)\n",
+            newFlags,
+            (unsigned long long)gLixRkKernelGhostCvCorrelationId,
+            gLixRkKernelGhostCvScopeValid ? (unsigned)gLixRkKernelGhostCvScope.Type : 0u,
+            start,
+            end);
+    }
 }
 
 
@@ -2460,7 +2849,8 @@ IntLixRootkitOnCredIntegrityViolation(
     //  - 视图 A: 基线/完整性引擎中“该进程 cred 应当保持不变”的期望;
     //  - 视图 B: 实际 struct cred 内容 (hash 已发生变化)。
     //
-    pEvent->Header.Action  = introGuestNotAllowed;
+    // Default: do not block tracing/debug patching in the guest; use trust state to decide escalation.
+    pEvent->Header.Action  = introGuestAllowed;
     pEvent->Header.Reason  = introReasonNoException;
     pEvent->Header.MitreID = idRootkit;
 
@@ -2512,6 +2902,34 @@ IntLixRootkitOnCredIntegrityViolation(
 
     // 附带基线版本，便于 daemon/UI 侧聚合/展示。
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    {
+        // Best-effort attribution: treat the affected process as the subject (proc:<name> modifier).
+        QWORD modId = 0;
+        LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+        (void)IntLixRkBaselineGetModifierInfoForTask(Task, &modId, &trust, NULL);
+
+        pEvent->ModifierId    = modId;
+        pEvent->ModifierTrust = (DWORD)trust;
+
+        const char *srcName = procName ? procName : "";
+        SIZE_T srcLen = strnlen(srcName, LIX_COMM_SIZE);
+        if (srcLen > 50)
+        {
+            srcLen = 50;
+        }
+
+        char modName[64];
+        snprintf(modName, sizeof(modName), "proc:%.*s", (int)srcLen, srcName);
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassCrossView,
+                         rkEvidenceValidCrossView,
+                         0);
+    pEvent->Evidence.CrossView.CvId        = 9;     // CV-9: credentials consistency (includes integrity view).
+    pEvent->Evidence.CrossView.ViewMask    = 0x3;   // A(integrity/baseline) + B(actual cred state)
+    pEvent->Evidence.CrossView.ScopeObject = Task->Gva;
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -2583,6 +3001,9 @@ IntLixRootkitPeriodicCheck(
     // Simplified policy evolution: auto-switch between fixed monitoring profiles based on trust evolution.
     IntLixRkMaybeUpdateAutoProfile();
 
+    // Expire any stale inline EXEC hooks (page-granular) to avoid long-lived VMEXIT storms on hot pages.
+    IntLixRkBaselineExpireInlineExecHooks(gGuest.TimerCalls);
+
     //
     // 1) 静态锚点完整性检查 (T0 vs 当前值)。
     //
@@ -2639,10 +3060,36 @@ IntLixRootkitPeriodicCheck(
     // 本周期内的“当前时间”快照，供后续各视图调度使用。
     const QWORD now = gGuest.TimerCalls;
 
-    BOOLEAN processCvPending = gLixRkProcessCvPending;
-    BOOLEAN moduleCvPending  = gLixRkModuleCvPending;
-    BOOLEAN socketCvPending  = gLixRkSocketCvPending;
-    BOOLEAN kernelCvPending  = gLixRkKernelGhostCvPending;
+    DWORD processCvTriggers = gLixRkProcessCvPendingTriggers;
+    DWORD moduleCvTriggers  = gLixRkModuleCvPendingTriggers;
+    DWORD socketCvTriggers  = gLixRkCvSocketEnabled ? gLixRkSocketCvPendingTriggers : 0;
+    DWORD socketTruthTriggers = gLixRkSocketTruthPendingTriggers;
+    DWORD kernelCvTriggers  = gLixRkKernelGhostCvPendingTriggers;
+
+    const BOOLEAN processCvPending = (0 != processCvTriggers);
+    const BOOLEAN moduleCvPending  = (0 != moduleCvTriggers);
+    const BOOLEAN socketCvPending  = (0 != socketCvTriggers);
+    const BOOLEAN socketTruthPending = (0 != socketTruthTriggers);
+    const BOOLEAN kernelCvPending  = (0 != kernelCvTriggers);
+
+    // Snapshot correlation ids for deferred requests (best-effort).
+    const QWORD processCvCorr = gLixRkProcessCvCorrelationId;
+    const QWORD moduleCvCorr  = gLixRkModuleCvCorrelationId;
+    const QWORD socketCvCorr  = gLixRkSocketCvCorrelationId;
+    const QWORD socketTruthCorr = gLixRkSocketTruthCorrelationId;
+    const QWORD kernelCvCorr  = gLixRkKernelGhostCvCorrelationId;
+
+    // Consume the pending triggers (best-effort). Any new requests will set them again for the next tick.
+    gLixRkProcessCvPendingTriggers     = 0;
+    gLixRkModuleCvPendingTriggers      = 0;
+    gLixRkSocketCvPendingTriggers      = 0;
+    gLixRkSocketTruthPendingTriggers   = 0;
+    gLixRkKernelGhostCvPendingTriggers = 0;
+    gLixRkProcessCvCorrelationId       = 0;
+    gLixRkModuleCvCorrelationId        = 0;
+    gLixRkSocketCvCorrelationId        = 0;
+    gLixRkSocketTruthCorrelationId     = 0;
+    gLixRkKernelGhostCvCorrelationId   = 0;
 
     // Snapshot and clear any scoped requests (best-effort).
     LIX_RK_SCAN_SCOPE procScope;
@@ -2689,11 +3136,15 @@ IntLixRootkitPeriodicCheck(
     gLixRkKernelGhostCvScopeValid = FALSE;
     memzero(&gLixRkKernelGhostCvScope, sizeof(gLixRkKernelGhostCvScope));
 
+    const BOOLEAN procScanActive = (NULL != gLixRkProcScanViews);
+    const BOOLEAN credScanActive = (NULL != gLixRkCredScan.Cursor.Next);
+    const BOOLEAN credTemplateScanActive = (NULL != gLixRkCredTemplateScan.Cursor.Next);
+    const BOOLEAN socketScanActive = (NULL != gLixRkSockScanViews);
+
     BOOLEAN needCrossView = FALSE;
 
     //
-    // kernelCvPending: only force an immediate ghost scan in Aggressive profile; otherwise just consume the flag.
-    gLixRkKernelGhostCvPending = FALSE;
+    // kernelCvPending: only force an immediate ghost scan in Aggressive profile; otherwise treat it as a hint.
 
     //
     // NOTE:
@@ -2706,7 +3157,8 @@ IntLixRootkitPeriodicCheck(
     // 因此这里仅将 process/module/socket pending 作为“强制跑一次交叉视图”的来源；
     // kernelCvPending 只做消费清零，真正的 ghost 扫描在后续 CV‑2 单独调度。
     //
-    if (processCvPending || moduleCvPending || socketCvPending)
+    if (procScanActive || credScanActive || credTemplateScanActive || socketScanActive ||
+        processCvPending || moduleCvPending || socketCvPending || socketTruthPending)
     {
         needCrossView = TRUE;
     }
@@ -2721,10 +3173,10 @@ IntLixRootkitPeriodicCheck(
     if (needCrossView)
     {
         sLastCrossViewCheckTick   = now;
-        gLixRkProcessCvPending     = FALSE;
-        gLixRkModuleCvPending      = FALSE;
-        gLixRkSocketCvPending      = FALSE;
-        gLixRkKernelGhostCvPending = FALSE;
+        gLixRkProcessCvPendingTriggers     = 0;
+        gLixRkModuleCvPendingTriggers      = 0;
+        gLixRkSocketCvPendingTriggers      = 0;
+        gLixRkKernelGhostCvPendingTriggers = 0;
 
         if (gLixRkViewsEnabled)
         {
@@ -2738,78 +3190,210 @@ IntLixRootkitPeriodicCheck(
                 (QWORD)IG_TIMER_FREQUENCY * (QWORD)gLixRkCvModuleIntervalSec;
             const QWORD cvLsmTicks =
                 (QWORD)IG_TIMER_FREQUENCY * (QWORD)gLixRkCvLsmIntervalSec;
-            const LIX_RK_SCAN_SCOPE *procCvScope =
-                (procScopeValid && procScope.Type == lixRkScopeProcess) ? &procScope : NULL;
-            const LIX_RK_SCAN_SCOPE *sockCvScope =
-                (sockScopeValid && sockScope.Type == lixRkScopeSocket) ? &sockScope : NULL;
             const LIX_RK_SCAN_SCOPE *modCvScope =
                 (modScopeValid && modScope.Type == lixRkScopeModule) ? &modScope : NULL;
 
             const BOOLEAN forceProcCv    = processCvPending;
             const BOOLEAN forceProcfs    = processCvPending;
-            const BOOLEAN forceSockCv    = socketCvPending;
+            const BOOLEAN forceSockCv    = gLixRkCvSocketEnabled ? socketCvPending : FALSE;
             const BOOLEAN forceModuleCv  = moduleCvPending;
 
+            const BOOLEAN procOrCredScanActive =
+                (NULL != gLixRkProcScanViews) ||
+                (NULL != gLixRkCredScan.Cursor.Next) ||
+                (NULL != gLixRkCredTemplateScan.Cursor.Next);
+
             if ((LIX_RK_CV_PROC_ENABLED || LIX_RK_CV_CRED_ENABLED) &&
-                (forceProcCv ||
+                (procOrCredScanActive ||
+                 forceProcCv ||
                  0 == sLastCvProcTick ||
                  (now - sLastCvProcTick) >= cvProcTicks))
             {
-                sLastCvProcTick = now;
+                // For paged scans, keep progressing every periodic tick once a window starts.
+                // Only refresh the interval timestamp when opening a new window.
+                if (!procOrCredScanActive)
+                {
+                    sLastCvProcTick = now;
+                }
 
                 if (LIX_RK_CV_PROC_ENABLED)
                 {
-                    LIX_RK_PROCESS_VIEWS *procViews = NULL;
-                    INTSTATUS status = IntLixRkBuildProcessViewsPaged(&procViews,
-                                                                      LIX_RK_CV_PROC_TASKS_PER_BATCH,
-                                                                      &gLixRkProcScan.Cursor,
-                                                                      &gLixRkProcScan.WindowDone,
-                                                                      procCvScope);
-                    if (INT_SUCCESS(status) && procViews != NULL)
+                    if (NULL == gLixRkProcScanViews)
                     {
-                        // 仅在一个窗口完成后再做差集，避免分页期间的误报。
-                        if (gLixRkProcScan.WindowDone)
+                        gLixRkProcScan.TriggerFlags =
+                            rkTriggerPeriodic | (forceProcCv ? processCvTriggers : 0);
+                        gLixRkProcScan.CorrelationId = forceProcCv ? processCvCorr : 0;
+
+                        gLixRkProcScan.ScopeValid = (procScopeValid && procScope.Type == lixRkScopeProcess);
+                        if (gLixRkProcScan.ScopeValid)
                         {
-                            IntLixRkDetectProcessCrossView(procViews);
+                            gLixRkProcScan.Scope = procScope;
                         }
-                        IntLixRkFreeProcessViews(&procViews);
+                        else
+                        {
+                            memzero(&gLixRkProcScan.Scope, sizeof(gLixRkProcScan.Scope));
+                        }
+
+                        gLixRkProcScan.Cursor.Next = NULL;
+                        gLixRkProcScan.WindowDone = FALSE;
+
+                        const LIX_RK_SCAN_SCOPE *procInitScope =
+                            (gLixRkProcScan.ScopeValid && gLixRkProcScan.Scope.Type == lixRkScopeProcess)
+                                ? &gLixRkProcScan.Scope
+                                : NULL;
+
+                        INTSTATUS status = IntLixRkInitProcessViews(&gLixRkProcScanViews, procInitScope);
+                        if (!INT_SUCCESS(status) || NULL == gLixRkProcScanViews)
+                        {
+                            if (NULL != gLixRkProcScanViews)
+                            {
+                                IntLixRkFreeProcessViews(&gLixRkProcScanViews);
+                            }
+                            gLixRkProcScan.Cursor.Next = NULL;
+                            gLixRkProcScan.WindowDone = FALSE;
+                            gLixRkProcScan.TriggerFlags = 0;
+                            gLixRkProcScan.CorrelationId = 0;
+                            gLixRkProcScan.ScopeValid = FALSE;
+                            memzero(&gLixRkProcScan.Scope, sizeof(gLixRkProcScan.Scope));
+                        }
+                    }
+                    else if (forceProcCv)
+                    {
+                        // Best-effort: merge any new deferred request flags into the ongoing scan.
+                        gLixRkProcScan.TriggerFlags |= processCvTriggers;
+                        if (0 == gLixRkProcScan.CorrelationId)
+                        {
+                            gLixRkProcScan.CorrelationId = processCvCorr;
+                        }
+
+                        if (!gLixRkProcScan.ScopeValid && procScopeValid && procScope.Type == lixRkScopeProcess)
+                        {
+                            gLixRkProcScan.Scope = procScope;
+                            gLixRkProcScan.ScopeValid = TRUE;
+                        }
+                    }
+
+                    if (NULL != gLixRkProcScanViews)
+                    {
+                        const LIX_RK_SCAN_SCOPE *procCvScope =
+                            (gLixRkProcScan.ScopeValid && gLixRkProcScan.Scope.Type == lixRkScopeProcess)
+                                ? &gLixRkProcScan.Scope
+                                : NULL;
+
+                        INTSTATUS status = IntLixRkProcessViewsCollectPhysicalPaged(gLixRkProcScanViews,
+                                                                                     LIX_RK_CV_PROC_TASKS_PER_BATCH,
+                                                                                     &gLixRkProcScan.Cursor,
+                                                                                     &gLixRkProcScan.WindowDone,
+                                                                                     procCvScope);
+                        if (!INT_SUCCESS(status))
+                        {
+                            WARNING("[LIX-RK] CV-1 process scan (paged physical) failed: 0x%08x\n", status);
+                            IntLixRkFreeProcessViews(&gLixRkProcScanViews);
+                            gLixRkProcScan.Cursor.Next = NULL;
+                            gLixRkProcScan.WindowDone = FALSE;
+                            gLixRkProcScan.TriggerFlags = 0;
+                            gLixRkProcScan.CorrelationId = 0;
+                            gLixRkProcScan.ScopeValid = FALSE;
+                            memzero(&gLixRkProcScan.Scope, sizeof(gLixRkProcScan.Scope));
+                        }
+                        else if (gLixRkProcScan.WindowDone)
+                        {
+                            IntLixRkCvSetCurrentRunContext(1,
+                                                           gLixRkProcScan.TriggerFlags,
+                                                           gLixRkProcScan.CorrelationId);
+                            IntLixRkDetectProcessCrossView(gLixRkProcScanViews);
+                            IntLixRkPendingHiddenProcessFlush();
+                            IntLixRkPendingCv1DesyncFlush();
+                            IntLixRkCvReportSummary(1, "process");
+
+                            IntLixRkFreeProcessViews(&gLixRkProcScanViews);
+                            gLixRkProcScan.Cursor.Next = NULL;
+                            gLixRkProcScan.WindowDone = FALSE;
+                            gLixRkProcScan.TriggerFlags = 0;
+                            gLixRkProcScan.CorrelationId = 0;
+                            gLixRkProcScan.ScopeValid = FALSE;
+                            memzero(&gLixRkProcScan.Scope, sizeof(gLixRkProcScan.Scope));
+                        }
                     }
                 }
 
                 if (LIX_RK_CV_CRED_ENABLED)
                 {
+                    // Paged CV-3: set the run context when starting a new full scan.
+                    if (NULL == gLixRkCredScan.Cursor.Next)
+                    {
+                        gLixRkCredScan.TriggerFlags =
+                            rkTriggerPeriodic | (forceProcCv ? processCvTriggers : 0);
+                        gLixRkCredScan.CorrelationId =
+                            forceProcCv ? processCvCorr : 0;
+
+                        IntLixRkCvSetCurrentRunContext(3,
+                                                       gLixRkCredScan.TriggerFlags,
+                                                       gLixRkCredScan.CorrelationId);
+                    }
+                    else if (forceProcCv)
+                    {
+                        gLixRkCredScan.TriggerFlags |= processCvTriggers;
+                        if (0 == gLixRkCredScan.CorrelationId)
+                        {
+                            gLixRkCredScan.CorrelationId = processCvCorr;
+                        }
+                    }
+
                     IntLixRkDetectCredCrossViewPaged(LIX_RK_CV_CRED_TASKS_PER_BATCH,
                                                      &gLixRkCredScan.Cursor,
                                                      &gLixRkCredScan.WindowDone);
                 }
                 IntLixRkProcessPendingAgeout();
 
-                if (LIX_RK_CV_PROC_ENABLED && gLixRkProcScan.WindowDone)
-                {
-                    gLixRkProcScan.Cursor.Next = NULL;
-                    gLixRkProcScan.WindowDone = FALSE;
-                    IntLixRkPendingHiddenProcessFlush();
-                    IntLixRkPendingCv1DesyncFlush();
-                }
-
                 if (LIX_RK_CV_CRED_ENABLED && gLixRkCredScan.WindowDone)
                 {
+                    IntLixRkPendingCredShareFlush();
+
+                    IntLixRkCvReportSummary(3, "cred");
+
                     gLixRkCredScan.Cursor.Next = NULL;
                     gLixRkCredScan.WindowDone = FALSE;
-                    IntLixRkPendingCredShareFlush();
+                    gLixRkCredScan.TriggerFlags = 0;
+                    gLixRkCredScan.CorrelationId = 0;
                 }
 
                 // CV-9: init_cred 模板滥用检测（分批）
 #if LIX_RK_CV_CRED_TEMPLATE_ENABLED
                 {
+                    // Paged CV-9: set the run context when starting a new full scan.
+                    if (NULL == gLixRkCredTemplateScan.Cursor.Next)
+                    {
+                        gLixRkCredTemplateScan.TriggerFlags =
+                            rkTriggerPeriodic | (forceProcCv ? processCvTriggers : 0);
+                        gLixRkCredTemplateScan.CorrelationId =
+                            forceProcCv ? processCvCorr : 0;
+
+                        IntLixRkCvSetCurrentRunContext(9,
+                                                       gLixRkCredTemplateScan.TriggerFlags,
+                                                       gLixRkCredTemplateScan.CorrelationId);
+                    }
+                    else if (forceProcCv)
+                    {
+                        gLixRkCredTemplateScan.TriggerFlags |= processCvTriggers;
+                        if (0 == gLixRkCredTemplateScan.CorrelationId)
+                        {
+                            gLixRkCredTemplateScan.CorrelationId = processCvCorr;
+                        }
+                    }
+
                     BOOLEAN cv9Done = FALSE;
                     (void)IntLixRkDetectCredTemplateAbusePaged(LIX_RK_CV_CRED_TASKS_PER_BATCH,
                                                               &gLixRkCredTemplateScan.Cursor,
                                                               &cv9Done);
                     if (cv9Done)
                     {
+                        IntLixRkCvReportSummary(9, "cred_template");
+
                         gLixRkCredTemplateScan.Cursor.Next = NULL;
                         gLixRkCredTemplateScan.WindowDone = FALSE;
+                        gLixRkCredTemplateScan.TriggerFlags = 0;
+                        gLixRkCredTemplateScan.CorrelationId = 0;
                     }
                 }
 #endif
@@ -2825,38 +3409,211 @@ IntLixRootkitPeriodicCheck(
                  (now - sLastCvProcfsTick) >= cvProcfsTicks))
             {
                 sLastCvProcfsTick = now;
-                (void)IntLixRkDetectTasklistVsProcfsScoped(procCvScope);
+                const DWORD procfsFlags = rkTriggerPeriodic | (forceProcfs ? processCvTriggers : 0);
+                const QWORD procfsCorr  = forceProcfs ? processCvCorr : 0;
+                IntLixRkCvSetCurrentRunContext(5, procfsFlags, procfsCorr);
+
+                const LIX_RK_SCAN_SCOPE *procfsScope =
+                    (procScopeValid && procScope.Type == lixRkScopeProcess) ? &procScope : NULL;
+                INTSTATUS status = IntLixRkDetectTasklistVsProcfsScoped(procfsScope);
+                if (INT_SUCCESS(status))
+                {
+                    IntLixRkCvReportSummary(5, "procfs");
+                }
             }
 
+            //
+            // CV-7: socket cross-view (paged physical FD collection).
+            //
+            const BOOLEAN sockScanActive = (NULL != gLixRkSockScanViews && !gLixRkSockScanTruthMode);
             if (LIX_RK_CV_SOCKET_ENABLED &&
-                (forceSockCv ||
+                gLixRkCvSocketEnabled &&
+                (sockScanActive ||
+                 forceSockCv ||
                  0 == sLastCvSockTick ||
                  (now - sLastCvSockTick) >= cvSockTicks))
             {
-                sLastCvSockTick = now;
-
-                LIX_RK_SOCKET_VIEWS *sockViews = NULL;
-                INTSTATUS status = IntLixRkBuildSocketViewsPaged(&sockViews,
-                                                                 LIX_RK_CV_SOCKET_TASKS_PER_BATCH,
-                                                                 &gLixRkSockScan.Cursor,
-                                                                 &gLixRkSockScan.WindowDone,
-                                                                 sockCvScope);
-                if (INT_SUCCESS(status) && NULL != sockViews)
+                // Start a new window when no scan is active.
+                if (!sockScanActive)
                 {
-                    if (gLixRkSockScan.WindowDone)
+                    sLastCvSockTick = now;
+
+                    gLixRkSockScanTruthMode = FALSE;
+
+                    gLixRkSockScan.TriggerFlags =
+                        rkTriggerPeriodic | (forceSockCv ? socketCvTriggers : 0);
+                    gLixRkSockScan.CorrelationId =
+                        forceSockCv ? socketCvCorr : now;
+
+                    gLixRkSockScan.ScopeValid =
+                        (sockScopeValid &&
+                         (sockScope.Type == lixRkScopeSocket || sockScope.Type == lixRkScopeProcess));
+                    if (gLixRkSockScan.ScopeValid)
                     {
-                        IntLixRkDetectSocketCrossView(sockViews);
+                        gLixRkSockScan.Scope = sockScope;
                     }
-                    IntLixRkFreeSocketViews(&sockViews);
+                    else
+                    {
+                        memzero(&gLixRkSockScan.Scope, sizeof(gLixRkSockScan.Scope));
+                    }
+
+                    gLixRkSockScan.Cursor.Next = NULL;
+
+                    INTSTATUS status = IntLixRkInitSocketViews(&gLixRkSockScanViews, TRUE);
+                    if (!INT_SUCCESS(status) || NULL == gLixRkSockScanViews)
+                    {
+                        if (NULL != gLixRkSockScanViews)
+                        {
+                            IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+                        }
+                        gLixRkSockScanTruthMode = FALSE;
+                        gLixRkSockScan.TriggerFlags = 0;
+                        gLixRkSockScan.CorrelationId = 0;
+                        gLixRkSockScan.ScopeValid = FALSE;
+                        memzero(&gLixRkSockScan.Scope, sizeof(gLixRkSockScan.Scope));
+                        gLixRkSockScan.Cursor.Next = NULL;
+                        goto socket_cv_done;
+                    }
+                }
+                else if (forceSockCv)
+                {
+                    // Best-effort: merge any new deferred request flags into the ongoing scan.
+                    gLixRkSockScan.TriggerFlags |= socketCvTriggers;
+                    // Keep the window correlation id stable; it is already initialized at scan start.
+
+                    if (!gLixRkSockScan.ScopeValid &&
+                        sockScopeValid &&
+                        (sockScope.Type == lixRkScopeSocket || sockScope.Type == lixRkScopeProcess))
+                    {
+                        gLixRkSockScan.Scope = sockScope;
+                        gLixRkSockScan.ScopeValid = TRUE;
+                    }
                 }
 
-                if (gLixRkSockScan.WindowDone)
+                const LIX_RK_SCAN_SCOPE *scanScope =
+                    (gLixRkSockScan.ScopeValid &&
+                     (gLixRkSockScan.Scope.Type == lixRkScopeSocket || gLixRkSockScan.Scope.Type == lixRkScopeProcess))
+                    ? &gLixRkSockScan.Scope
+                    : NULL;
+
+                BOOLEAN sockDone = FALSE;
+                INTSTATUS status = IntLixRkSocketViewsCollectPhysicalPaged(gLixRkSockScanViews,
+                                                                          gLixRkCvSocketTasksPerBatch,
+                                                                          &gLixRkSockScan.Cursor,
+                                                                          &sockDone,
+                                                                          scanScope);
+                if (!INT_SUCCESS(status))
                 {
+                    WARNING("[LIX-RK] CV-7 socket scan (paged physical) failed: 0x%08x\n", status);
+                    if (NULL != gLixRkSockScanViews)
+                    {
+                        IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+                    }
+                    gLixRkSockScanTruthMode = FALSE;
                     gLixRkSockScan.Cursor.Next = NULL;
-                    gLixRkSockScan.WindowDone = FALSE;
+                    gLixRkSockScan.TriggerFlags = 0;
+                    gLixRkSockScan.CorrelationId = 0;
+                    gLixRkSockScan.ScopeValid = FALSE;
+                    memzero(&gLixRkSockScan.Scope, sizeof(gLixRkSockScan.Scope));
+                    goto socket_cv_done;
+                }
+
+                if (sockDone)
+                {
+                    IntLixRkCvSetCurrentRunContext(7,
+                                                   gLixRkSockScan.TriggerFlags,
+                                                   gLixRkSockScan.CorrelationId);
+                    IntLixRkDetectSocketCrossView(gLixRkSockScanViews);
+                    IntLixRkFreeSocketViews(&gLixRkSockScanViews);
                     IntLixRkPendingHiddenSocketFlush();
+                    IntLixRkCvReportSummary(7, "socket");
+
+                    gLixRkSockScanTruthMode = FALSE;
+                    gLixRkSockScan.Cursor.Next = NULL;
+                    gLixRkSockScan.TriggerFlags = 0;
+                    gLixRkSockScan.CorrelationId = 0;
+                    gLixRkSockScan.ScopeValid = FALSE;
+                    memzero(&gLixRkSockScan.Scope, sizeof(gLixRkSockScan.Scope));
                 }
             }
+socket_cv_done:
+            ;
+
+            //
+            // P0-3: If CV-7 is disabled, still allow a best-effort physical FD-based socket truth snapshot
+            // when requested (typically after /proc integrity alerts).
+            //
+            if (LIX_RK_CV_SOCKET_ENABLED &&
+                !gLixRkCvSocketEnabled)
+            {
+                const BOOLEAN truthScanActive = (NULL != gLixRkSockScanViews && gLixRkSockScanTruthMode);
+                if (socketTruthPending || truthScanActive)
+                {
+                    if (!truthScanActive)
+                    {
+                        sLastCvSockTick = now;
+
+                        gLixRkSockScanTruthMode = TRUE;
+                        gLixRkSockScan.TriggerFlags = rkTriggerPeriodic | socketTruthTriggers;
+                        gLixRkSockScan.CorrelationId = (0 != socketTruthCorr) ? socketTruthCorr : now;
+                        gLixRkSockScan.ScopeValid = FALSE;
+                        memzero(&gLixRkSockScan.Scope, sizeof(gLixRkSockScan.Scope));
+
+                        gLixRkSockScan.Cursor.Next = NULL;
+
+                        INTSTATUS status = IntLixRkInitSocketViews(&gLixRkSockScanViews, FALSE);
+                        if (!INT_SUCCESS(status) || NULL == gLixRkSockScanViews)
+                        {
+                            if (NULL != gLixRkSockScanViews)
+                            {
+                                IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+                            }
+                            gLixRkSockScanTruthMode = FALSE;
+                            gLixRkSockScan.TriggerFlags = 0;
+                            gLixRkSockScan.CorrelationId = 0;
+                            gLixRkSockScan.Cursor.Next = NULL;
+                            goto socket_truth_done;
+                        }
+                    }
+
+                    BOOLEAN truthDone = FALSE;
+                    INTSTATUS status = IntLixRkSocketViewsCollectPhysicalPaged(gLixRkSockScanViews,
+                                                                              gLixRkCvSocketTasksPerBatch,
+                                                                              &gLixRkSockScan.Cursor,
+                                                                              &truthDone,
+                                                                              NULL);
+                    if (!INT_SUCCESS(status))
+                    {
+                        WARNING("[LIX-RK] socket truth scan (paged physical) failed: 0x%08x\n", status);
+                        if (NULL != gLixRkSockScanViews)
+                        {
+                            IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+                        }
+                        gLixRkSockScanTruthMode = FALSE;
+                        gLixRkSockScan.Cursor.Next = NULL;
+                        gLixRkSockScan.TriggerFlags = 0;
+                        gLixRkSockScan.CorrelationId = 0;
+                        goto socket_truth_done;
+                    }
+
+                    if (truthDone)
+                    {
+                        IntLixRkCvSetCurrentRunContext(7,
+                                                       gLixRkSockScan.TriggerFlags,
+                                                       gLixRkSockScan.CorrelationId);
+                        (void)IntLixRkReportSocketTruthSnapshot(gLixRkSockScanViews);
+                        IntLixRkFreeSocketViews(&gLixRkSockScanViews);
+                        IntLixRkCvReportSummary(7, "socket_truth");
+
+                        gLixRkSockScanTruthMode = FALSE;
+                        gLixRkSockScan.Cursor.Next = NULL;
+                        gLixRkSockScan.TriggerFlags = 0;
+                        gLixRkSockScan.CorrelationId = 0;
+                    }
+                }
+            }
+socket_truth_done:
+            ;
 
             if (LIX_RK_CV_MODULE_ENABLED &&
                 (forceModuleCv ||
@@ -2886,8 +3643,14 @@ IntLixRootkitPeriodicCheck(
                 INTSTATUS status = IntLixRkBuildModuleViews(&modViews, modCvScope);
                 if (INT_SUCCESS(status) && NULL != modViews)
                 {
+                    const DWORD modFlags = rkTriggerPeriodic | (forceModuleCv ? moduleCvTriggers : 0);
+                    const QWORD modCorr  = forceModuleCv ? moduleCvCorr : 0;
+                    IntLixRkCvSetCurrentRunContext(4, modFlags, modCorr);
+
                     IntLixRkDetectModuleCrossView(modViews);
                     IntLixRkFreeModuleViews(&modViews);
+
+                    IntLixRkCvReportSummary(4, "module");
                 }
                 else if (NULL != modViews)
                 {
@@ -2906,7 +3669,11 @@ module_cv_done:
                 (now - sLastCvLsmTick) >= cvLsmTicks)
             {
                 sLastCvLsmTick = now;
+                const DWORD lsmFlags = rkTriggerPeriodic | (moduleCvPending ? moduleCvTriggers : 0);
+                const QWORD lsmCorr  = moduleCvPending ? moduleCvCorr : 0;
+                IntLixRkCvSetCurrentRunContext(10, lsmFlags, lsmCorr);
                 (void)IntLixRkDetectLsmHooks();
+                IntLixRkCvReportSummary(10, "lsm");
             }
         }
     }
@@ -2931,12 +3698,20 @@ module_cv_done:
         if (scopedGhost)
         {
             // Scoped ghost scan is cheap enough to run even outside Aggressive profile.
+            const DWORD ghostFlags = rkTriggerPeriodic | kernelCvTriggers;
+            const QWORD ghostCorr  = kernelCvCorr;
+            IntLixRkCvSetCurrentRunContext(2, ghostFlags, ghostCorr);
             (void)IntLixRkDetectVmaPtCrossViewScoped(&ghostScope);
+            IntLixRkCvReportSummary(2, "ghost");
         }
         else if (forceGhost || 0 == sLastCvGhostTick || (now - sLastCvGhostTick) >= cvGhostTicks)
         {
             sLastCvGhostTick = now;
+            const DWORD ghostFlags = rkTriggerPeriodic | (forceGhost ? kernelCvTriggers : 0);
+            const QWORD ghostCorr  = forceGhost ? kernelCvCorr : 0;
+            IntLixRkCvSetCurrentRunContext(2, ghostFlags, ghostCorr);
             (void)IntLixRkDetectVmaPtCrossView();
+            IntLixRkCvReportSummary(2, "ghost");
         }
     }
 
@@ -3153,7 +3928,7 @@ IntLixRootkitOnKsymLookup(
         modScope.Module.CoreSize  = (DWORD)pDrv->Lix.CoreLayout.Size;
         strlcpy(modScope.Module.Name, drvName, sizeof(modScope.Module.Name));
 
-        IntLixRootkitRequestModuleCrossViewScoped(&modScope);
+        IntLixRootkitRequestModuleCrossViewScoped(&modScope, rkTriggerDetour);
     }
 
     //
@@ -3170,12 +3945,17 @@ IntLixRootkitOnKsymLookup(
         pEvent->Header.Flags |= ALERT_FLAG_BETA;
     }
 
-    pEvent->Header.Action  = introGuestNotAllowed;
+    // Default: do not block tracing/debug patching in the guest; use trust state to decide escalation.
+    pEvent->Header.Action  = introGuestAllowed;
     pEvent->Header.Reason  = introReasonNoException;
     pEvent->Header.MitreID = idRootkit;
 
     // 补齐当前 CPU 上下文与当前进程信息，供 daemon 侧行为聚合稳定提取 callsite/process。
     IntAlertFillCpuContext(TRUE, &pEvent->Header.CpuContext);
+    if (0 != CallerRip && pEvent->Header.CpuContext.Valid)
+    {
+        pEvent->Header.CpuContext.Rip = CallerRip;
+    }
     if (NULL != Task)
     {
         IntAlertFillLixProcess(Task, &pEvent->Header.CurrentProcess);
@@ -3190,9 +3970,9 @@ IntLixRootkitOnKsymLookup(
 
     memzero(pEvent->RuleId, sizeof(pEvent->RuleId));
     memzero(pEvent->RuleName, sizeof(pEvent->RuleName));
-    strncpy(pEvent->RuleId,   "RK-SYM-ENUM",                sizeof(pEvent->RuleId)   - 1);
+    strlcpy(pEvent->RuleId,   "RK-SYM-ENUM",                sizeof(pEvent->RuleId));
     // 结构化 target: 对 RK-SYM-ENUM，将敏感符号名写入 RuleName，避免 daemon 侧依赖 Description 解析。
-    strncpy(pEvent->RuleName, nameBuf,                      sizeof(pEvent->RuleName) - 1);
+    strlcpy(pEvent->RuleName, nameBuf,                      sizeof(pEvent->RuleName));
 
     // Victim: 暂时视为内部对象，具体敏感符号名放在 Description 中。
     pEvent->Victim.Type = introObjectTypeInternal;
@@ -3224,6 +4004,16 @@ IntLixRootkitOnKsymLookup(
     pEvent->ModifierId      = modId;
     pEvent->ModifierTrust   = (DWORD)trust;
     strlcpy(pEvent->ModifierName, drvName ? drvName : "unknown", sizeof(pEvent->ModifierName));
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerDetour);
+    pEvent->Evidence.Behavior.Operation        = rkBehaviorKsymLookup;
+    pEvent->Evidence.Behavior.CallerRip        = CallerRip;
+    pEvent->Evidence.Behavior.CallerModuleBase = (NULL != pDrv) ? pDrv->BaseVa : 0;
+    pEvent->Evidence.Behavior.Arg0             = NameGva;
+    pEvent->Evidence.Behavior.Arg1             = (QWORD)riskScore;
 
     status = IntNotifyIntroEvent(introEventRootkitViolation,
                                  pEvent,
@@ -3297,12 +4087,19 @@ IntLixRootkitReportNfHookEvent(
         pEvent->Header.Flags |= ALERT_FLAG_BETA;
     }
 
-    pEvent->Header.Action  = introGuestNotAllowed;
+    // Default: do not block tracing/debug patching in the guest; use trust state to decide escalation.
+    pEvent->Header.Action  = introGuestAllowed;
     pEvent->Header.Reason  = introReasonNoException;
     pEvent->Header.MitreID = idRootkit;
 
     // 补齐当前 CPU 上下文与当前进程信息，便于 daemon 侧聚合与定位。
     IntAlertFillCpuContext(TRUE, &pEvent->Header.CpuContext);
+    if (0 != CallerRip && pEvent->Header.CpuContext.Valid)
+    {
+        // For detour events, the detour RIP points inside the in-guest detour page.
+        // Use the original caller return address as the effective "callsite".
+        pEvent->Header.CpuContext.Rip = CallerRip;
+    }
     if (NULL != Task)
     {
         IntAlertFillLixProcess(Task, &pEvent->Header.CurrentProcess);
@@ -3359,6 +4156,16 @@ IntLixRootkitReportNfHookEvent(
     pEvent->ModifierTrust   = (DWORD)trust;
     strlcpy(pEvent->ModifierName, drvName ? drvName : "unknown", sizeof(pEvent->ModifierName));
 
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerDetour);
+    pEvent->Evidence.Behavior.Operation        = IsRegister ? rkBehaviorNfRegisterHook : rkBehaviorNfUnregisterHook;
+    pEvent->Evidence.Behavior.CallerRip        = CallerRip;
+    pEvent->Evidence.Behavior.CallerModuleBase = (NULL != pDrv) ? pDrv->BaseVa : 0;
+    pEvent->Evidence.Behavior.Arg0             = NetGva;
+    pEvent->Evidence.Behavior.Arg1             = OpsGva;
+
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
                                            sizeof(*pEvent));
@@ -3391,11 +4198,11 @@ IntLixRootkitReportNfHookEvent(
                 strlcpy(modScope.Module.Name, drvName, sizeof(modScope.Module.Name));
             }
 
-            IntLixRootkitRequestModuleCrossViewScoped(&modScope);
+            IntLixRootkitRequestModuleCrossViewScoped(&modScope, rkTriggerDetour);
         }
         else
         {
-            IntLixRootkitRequestModuleCrossView();
+            IntLixRootkitRequestModuleCrossView(rkTriggerDetour);
         }
     }
 }
@@ -3522,6 +4329,7 @@ IntLixRootkitOnTracePatch(
     _In_opt_ const KERNEL_DRIVER *OriginatorDrv,
     _In_ QWORD PatchGva,
     _In_ WORD PatchLength,
+    _In_ QWORD CallerRip,
     _In_ BOOLEAN IsFtrace
     )
 {
@@ -3574,12 +4382,19 @@ IntLixRootkitOnTracePatch(
         pEvent->Header.Flags |= ALERT_FLAG_BETA;
     }
 
-    pEvent->Header.Action  = introGuestNotAllowed;
+    // Default: do not block tracing/debug patching in the guest; use trust state to decide escalation.
+    pEvent->Header.Action  = introGuestAllowed;
     pEvent->Header.Reason  = introReasonNoException;
     pEvent->Header.MitreID = idRootkit;
 
     // 补齐 CPU 上下文与当前进程信息，便于 daemon 侧聚合与定位。
     IntAlertFillCpuContext(TRUE, &pEvent->Header.CpuContext);
+    if (0 != CallerRip && pEvent->Header.CpuContext.Valid)
+    {
+        // For detour events, the detour RIP points inside the in-guest detour page.
+        // Use the original caller return address as the effective "callsite".
+        pEvent->Header.CpuContext.Rip = CallerRip;
+    }
     IntAlertFillLixCurrentProcess(&pEvent->Header.CurrentProcess);
 
     pEvent->EventType = rkEventSuspiciousHook;
@@ -3607,12 +4422,13 @@ IntLixRootkitOnTracePatch(
     }
 
     snprintf(pEvent->Description, sizeof(pEvent->Description),
-             "CV-12 trace/patch: victim_module='%s' origin_module='%s' addr=0x%016llx len=%u kind=%s",
+             "CV-12 trace/patch: victim_module='%s' origin_module='%s' addr=0x%016llx len=%u kind=%s callerRip=0x%016llx",
              drvName ? drvName : "",
              origName ? origName : "",
              PatchGva,
              (unsigned)PatchLength,
-             IsFtrace ? "ftrace" : "text_poke");
+             IsFtrace ? "ftrace" : "text_poke",
+             CallerRip);
 
     pEvent->ChangeSummary.OldValue = 0;
     pEvent->ChangeSummary.NewValue = PatchGva;
@@ -3626,6 +4442,26 @@ IntLixRootkitOnTracePatch(
     pEvent->ModifierId      = modId;
     pEvent->ModifierTrust   = (DWORD)trust;
     strlcpy(pEvent->ModifierName, origName ? origName : "unknown", sizeof(pEvent->ModifierName));
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerDetour);
+    pEvent->Evidence.Behavior.Operation        = rkBehaviorTracePatch;
+    pEvent->Evidence.Behavior.CallerRip        = CallerRip;
+    pEvent->Evidence.Behavior.CallerModuleBase = (NULL != OriginatorDrv) ? OriginatorDrv->BaseVa : 0;
+    pEvent->Evidence.Behavior.Arg0             = PatchGva;
+    pEvent->Evidence.Behavior.Arg1             = (QWORD)PatchLength;
+    pEvent->Evidence.Behavior.Arg2             = IsFtrace ? 1ull : 0ull;
+    pEvent->Evidence.Behavior.Arg3             = (NULL != Drv) ? Drv->BaseVa : 0;
+
+    // Trust-gated enforcement:
+    //  - Monitored/Benign: allow (log for audit + behavior baseline aggregation).
+    //  - Suspect: deny to prevent persistent kernel text patching by untrusted modifiers.
+    if (trust == lixRkModifierTrustSuspect)
+    {
+        pEvent->Header.Action = introGuestNotAllowed;
+    }
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -3685,7 +4521,8 @@ IntLixRootkitReportTraceRegistrationEvent(
         pEvent->Header.Flags |= ALERT_FLAG_BETA;
     }
 
-    pEvent->Header.Action  = introGuestNotAllowed;
+    // Default: do not block tracing registration APIs; let trust/policy decide escalation.
+    pEvent->Header.Action  = introGuestAllowed;
     pEvent->Header.Reason  = introReasonNoException;
     pEvent->Header.MitreID = idRootkit;
 
@@ -3741,15 +4578,74 @@ IntLixRootkitReportTraceRegistrationEvent(
     pEvent->ChangeSummary.OldValue = 0;
     pEvent->ChangeSummary.NewValue = ObjectGva;
 
-    // Baseline/modifier info: originator is the modifier.
+    // Baseline/modifier info:
+    //  - Prefer task attribution for tracefs/debugfs initiated operations (user-driven).
+    //  - Fallback to module attribution when Task is unavailable.
     QWORD modId = 0;
     LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
-    (void)IntLixRkBaselineGetModifierInfoForDriver(pDrv, &modId, &trust, NULL);
+    if (NULL != Task)
+    {
+        (void)IntLixRkBaselineGetModifierInfoForTask(Task, &modId, &trust, NULL);
+    }
+    else
+    {
+        (void)IntLixRkBaselineGetModifierInfoForDriver(pDrv, &modId, &trust, NULL);
+    }
 
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
     pEvent->ModifierId      = modId;
     pEvent->ModifierTrust   = (DWORD)trust;
-    strlcpy(pEvent->ModifierName, drvName ? drvName : "unknown", sizeof(pEvent->ModifierName));
+    if (NULL != Task)
+    {
+        char modName[64];
+        const char *srcName = NULL;
+        SIZE_T srcLen = 0;
+
+        if (NULL != Task->ProcName && 0 != Task->ProcNameLength)
+        {
+            srcName = Task->ProcName;
+            srcLen = Task->ProcNameLength;
+        }
+        else
+        {
+            srcName = Task->Comm;
+            srcLen = strnlen(Task->Comm, LIX_COMM_SIZE);
+        }
+
+        // Truncate for display; the stable modifier id is tracked separately via ModifierId.
+        if (srcLen > 50)
+        {
+            srcLen = 50;
+        }
+
+        snprintf(modName, sizeof(modName), "proc:%.*s", (int)srcLen, (NULL != srcName) ? srcName : "");
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+    else
+    {
+        strlcpy(pEvent->ModifierName, drvName ? drvName : "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    ROOTKIT_BEHAVIOR_OP traceOp = rkBehaviorUnknown;
+    if (NULL != RuleId)
+    {
+        traceOp = (NULL != strstr(RuleId, "UNREGISTER")) ? rkBehaviorTraceUnregister : rkBehaviorTraceRegister;
+    }
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerDetour);
+    pEvent->Evidence.Behavior.Operation        = (DWORD)traceOp;
+    pEvent->Evidence.Behavior.CallerRip        = CallerRip;
+    pEvent->Evidence.Behavior.CallerModuleBase = (NULL != pDrv) ? pDrv->BaseVa : 0;
+    pEvent->Evidence.Behavior.Arg0             = ObjectGva;
+
+    // Trust-gated enforcement: only block suspicious modifiers.
+    if (trust == lixRkModifierTrustSuspect)
+    {
+        pEvent->Header.Action = introGuestNotAllowed;
+    }
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -3926,10 +4822,10 @@ IntLixRootkitOnBpfSyscall(
     DWORD freqScore = 0;
 
     LIX_RK_BPF_VIEW_ENTRY *entry = IntLixRkBpfViewGetEntry(Task);
+    const QWORD now = gGuest.TimerCalls;
+
     if (NULL != entry)
     {
-        const QWORD now = gGuest.TimerCalls;
-
         entry->LastTick = now;
         entry->TotalSensitive++;
 
@@ -3965,9 +4861,45 @@ IntLixRootkitOnBpfSyscall(
     }
 
     // 简单阈值: 低于 40 的事件不产生告警, 仅用于视图统计。
-    if (riskScore < 40)
+    if (riskScore < 40) return;
+
+    // PID 1 的 systemd 在启动阶段/运行中可能会合法使用 eBPF (cgroup-bpf 等)。默认仅做统计不告警，
+    // 避免在 VM reboot/服务重启时刷屏。更细粒度的 allow/deny 应由行为基线策略层完成。
+    if (IntLixRkIsSystemdPid1(Task))
     {
+        static DWORD gLixRkBpfSystemdSuppressLogCount = 0;
+        if (gLixRkBpfSystemdSuppressLogCount < 8)
+        {
+            const char *procName = (NULL != Task->ProcName && 0 != Task->ProcNameLength)
+                                   ? Task->ProcName
+                                   : Task->Comm;
+
+            LOG("[LIX-RK] CV-11 suppress: systemd pid=1 bpf cmd=%u proc='%s' risk=%u (base=%u freq=%u)\n",
+                (unsigned)Cmd,
+                procName ? procName : "",
+                riskScore,
+                baseWeight,
+                freqScore);
+
+            gLixRkBpfSystemdSuppressLogCount++;
+        }
+
         return;
+    }
+
+    // 节流: 同一 PID 在短时间内重复触发敏感 BPF 命令时只上报一次，避免日志刷屏。
+    if (NULL != entry)
+    {
+        const QWORD throttleTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_BPF_ALERT_THROTTLE_SEC;
+        if (0 != entry->LastAlertTick &&
+            (now - entry->LastAlertTick) < throttleTicks)
+        {
+            entry->LastAlertCmd = Cmd;
+            return;
+        }
+
+        entry->LastAlertTick = now;
+        entry->LastAlertCmd  = Cmd;
     }
 
     EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
@@ -3981,12 +4913,19 @@ IntLixRootkitOnBpfSyscall(
         pEvent->Header.Flags |= ALERT_FLAG_BETA;
     }
 
-    pEvent->Header.Action  = introGuestNotAllowed;
+    // Default: do not block BPF usage in the guest; use trust state to decide escalation.
+    pEvent->Header.Action  = introGuestAllowed;
     pEvent->Header.Reason  = introReasonNoException;
     pEvent->Header.MitreID = idRootkit;
 
     // 补齐 CPU 上下文与当前进程信息，便于 daemon 侧行为聚合稳定提取 callsite/process。
     IntAlertFillCpuContext(TRUE, &pEvent->Header.CpuContext);
+    if (0 != CallerRip && pEvent->Header.CpuContext.Valid)
+    {
+        // For detour events, the detour RIP points inside the in-guest detour page.
+        // Use the original caller return address as the effective "callsite".
+        pEvent->Header.CpuContext.Rip = CallerRip;
+    }
     IntAlertFillLixProcess(Task, &pEvent->Header.CurrentProcess);
 
     pEvent->EventType = rkEventOther;
@@ -4022,8 +4961,57 @@ IntLixRootkitOnBpfSyscall(
     pEvent->ChangeSummary.OldValue = 0;
     pEvent->ChangeSummary.NewValue = Cmd;
 
-    // 附带基线版本，便于 daemon/UI 侧聚合/展示；该事件主体为用户态进程，因此 ModifierId 可能为 0。
+    // 附带基线/修改者信息：对 BPF 这类“进程驱动”的行为事件，将触发进程作为 modifier，
+    // 使 daemon 侧行为基线/soft-score 与 introcore 信任状态机可以稳定按主体演化。
+    QWORD modId = 0;
+    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+    (void)IntLixRkBaselineGetModifierInfoForTask(Task, &modId, &trust, NULL);
+
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    pEvent->ModifierId      = modId;
+    pEvent->ModifierTrust   = (DWORD)trust;
+
+    // ModifierName: use a stable "proc:<name>" label (aligned with other user-driven behavior events).
+    {
+        const char *srcName = NULL;
+        SIZE_T srcLen = 0;
+
+        if (NULL != Task->ProcName && 0 != Task->ProcNameLength)
+        {
+            srcName = Task->ProcName;
+            srcLen = Task->ProcNameLength;
+        }
+        else
+        {
+            srcName = Task->Comm;
+            srcLen = strnlen(Task->Comm, LIX_COMM_SIZE);
+        }
+
+        if (srcLen > 50)
+        {
+            srcLen = 50;
+        }
+
+        char modName[64];
+        snprintf(modName, sizeof(modName), "proc:%.*s", (int)srcLen, (NULL != srcName) ? srcName : "");
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerDetour);
+    pEvent->Evidence.Behavior.Operation        = rkBehaviorBpfSyscall;
+    pEvent->Evidence.Behavior.CallerRip        = CallerRip;
+    pEvent->Evidence.Behavior.CallerModuleBase = 0;
+    pEvent->Evidence.Behavior.Arg0             = Cmd;
+    pEvent->Evidence.Behavior.Arg1             = (QWORD)riskScore;
+
+    // Trust-gated enforcement: only block suspicious modifiers.
+    if (trust == lixRkModifierTrustSuspect)
+    {
+        pEvent->Header.Action = introGuestNotAllowed;
+    }
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -4035,7 +5023,6 @@ IntLixRootkitOnBpfSyscall(
     }
 
     UNREFERENCED_PARAMETER(AttrGva);
-    UNREFERENCED_PARAMETER(CallerRip);
 }
 
 
@@ -4070,7 +5057,7 @@ IntLixRootkitOnGetdents64(
             if (INT_SUCCESS(status) && NULL != path)
             {
                 // 仅关注 /proc 目录。
-                if (0 == strncmp(path, "/proc", 5))
+                if (0 == strcmp(path, "/proc") || 0 == strcmp(path, "/proc/"))
                 {
                     isProc = TRUE;
                 }
@@ -4112,7 +5099,8 @@ IntLixRkRealProcViewSnapshot(
     }
 
     const QWORD now = gGuest.TimerCalls;
-    if (now - gLixRkRealProcView.LastRefreshTick > (QWORD)LIX_RK_REAL_PROC_STALE_SEC)
+    const QWORD staleTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_REAL_PROC_STALE_SEC;
+    if (now - gLixRkRealProcView.LastRefreshTick > staleTicks)
     {
         return FALSE;
     }

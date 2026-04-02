@@ -189,6 +189,61 @@ IntHookGpaGetExistingEptEntry(
 }
 
 
+static void
+IntHookGpaUpdateEptOptLifecycleBestEffort(
+    _In_ const HOOK_GPA *Hook,
+    _In_ BOOLEAN Register
+    )
+{
+    if ((NULL == Hook) ||
+        (0U == Hook->Header.EptOptFamily) ||
+        (INVALID_EPTP_INDEX == gGuest.UntrustedEptIndex))
+    {
+        return;
+    }
+
+    INTSTATUS status = Register
+                       ? IntEptOptRegisterHookPage(gGuest.UntrustedEptIndex,
+                                                   Hook->GpaPage,
+                                                   Hook->Header.EptHookType,
+                                                   Hook->Header.EptOptFamily,
+                                                   Hook->Header.EptOptMode)
+                       : IntEptOptUnregisterHookPage(gGuest.UntrustedEptIndex,
+                                                     Hook->GpaPage,
+                                                     Hook->Header.EptHookType,
+                                                     Hook->Header.EptOptFamily,
+                                                     Hook->Header.EptOptMode);
+
+    if (!INT_SUCCESS(status) &&
+        (INT_STATUS_OPERATION_NOT_IMPLEMENTED != status) &&
+        (INT_STATUS_NOT_SUPPORTED != status))
+    {
+        WARNING("[WARNING] %s failed for GPA 0x%016llx, access %u, family %u, mode %u: 0x%08x\n",
+                Register ? "IntEptOptRegisterHookPage" : "IntEptOptUnregisterHookPage",
+                Hook->GpaPage,
+                Hook->Header.EptHookType,
+                Hook->Header.EptOptFamily,
+                Hook->Header.EptOptMode,
+                status);
+    }
+}
+
+
+static INTSTATUS
+IntHookGpaSetHookInternal(
+    _In_ QWORD Gpa,
+    _In_ DWORD Length,
+    _In_ BYTE Type,
+    _In_ PFUNC_EptViolationCallback Callback,
+    _In_opt_ void *Context,
+    _In_opt_ void *ParentHook,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
+    _Out_opt_ HOOK_GPA **Hook
+    );
+
+
 INTSTATUS
 IntHookGpaSetHook(
     _In_ QWORD Gpa,
@@ -198,6 +253,60 @@ IntHookGpaSetHook(
     _In_opt_ void *Context,
     _In_opt_ void *ParentHook,
     _In_opt_ DWORD Flags,
+    _Out_opt_ HOOK_GPA **Hook
+    )
+{
+    return IntHookGpaSetHookInternal(Gpa,
+                                     Length,
+                                     Type,
+                                     Callback,
+                                     Context,
+                                     ParentHook,
+                                     Flags,
+                                     0U,
+                                     0U,
+                                     Hook);
+}
+
+
+INTSTATUS
+IntHookGpaSetHookEptOpt(
+    _In_ QWORD Gpa,
+    _In_ DWORD Length,
+    _In_ BYTE Type,
+    _In_ PFUNC_EptViolationCallback Callback,
+    _In_opt_ void *Context,
+    _In_opt_ void *ParentHook,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
+    _Out_opt_ HOOK_GPA **Hook
+    )
+{
+    return IntHookGpaSetHookInternal(Gpa,
+                                     Length,
+                                     Type,
+                                     Callback,
+                                     Context,
+                                     ParentHook,
+                                     Flags,
+                                     EptOptFamily,
+                                     EptOptMode,
+                                     Hook);
+}
+
+
+static INTSTATUS
+IntHookGpaSetHookInternal(
+    _In_ QWORD Gpa,
+    _In_ DWORD Length,
+    _In_ BYTE Type,
+    _In_ PFUNC_EptViolationCallback Callback,
+    _In_opt_ void *Context,
+    _In_opt_ void *ParentHook,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
     _Out_opt_ HOOK_GPA **Hook
     )
 ///
@@ -313,6 +422,8 @@ IntHookGpaSetHook(
     pGpaHook->Header.Flags = Flags;
     pGpaHook->Header.HookType = hookTypeGpa;
     pGpaHook->Header.EptHookType = Type;
+    pGpaHook->Header.EptOptFamily = EptOptFamily;
+    pGpaHook->Header.EptOptMode = EptOptMode;
 
     pGpaHook->Callback = Callback;
     pGpaHook->GpaPage = Gpa & PAGE_MASK;
@@ -495,6 +606,8 @@ IntHookGpaSetHook(
     {
         IntHookGpaInsertHookInList(&gHooks->GpaHooks.GpaHooksExecute[hid], pGpaHook);
     }
+
+    IntHookGpaUpdateEptOptLifecycleBestEffort(pGpaHook, TRUE);
 
     if (NULL != Hook)
     {
@@ -819,6 +932,8 @@ IntHookGpaDeleteHookInternal(
     }
 
     RemoveEntryList(&Hook->Link);
+
+    IntHookGpaUpdateEptOptLifecycleBestEffort(Hook, FALSE);
 
     HpFreeAndNullWithTag(&Hook, IC_TAG_GPAH);
 

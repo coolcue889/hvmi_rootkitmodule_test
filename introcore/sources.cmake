@@ -78,6 +78,7 @@ set(introcore_sources
   src/guests/linux/lixfiles.c
   src/guests/linux/lixguest.c
   src/guests/linux/lixidt.c
+  src/guests/linux/lixeptopt.c
   src/guests/linux/lixkernel.c
   src/guests/linux/lixksym.c
   src/guests/linux/lixmm.c

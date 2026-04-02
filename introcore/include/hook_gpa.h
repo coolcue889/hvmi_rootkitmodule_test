@@ -144,6 +144,20 @@ IntHookGpaSetHook(
     );
 
 INTSTATUS
+IntHookGpaSetHookEptOpt(
+    _In_ QWORD Gpa,
+    _In_ DWORD Length,
+    _In_ BYTE  Type,
+    _In_ PFUNC_EptViolationCallback Callback,
+    _In_opt_ void *Context,
+    _In_opt_ void *ParentHook,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
+    _Out_opt_ HOOK_GPA **Hook
+    );
+
+INTSTATUS
 IntHookGpaRemoveHook(
     _Inout_ HOOK_GPA **Hook,
     _In_ DWORD Flags

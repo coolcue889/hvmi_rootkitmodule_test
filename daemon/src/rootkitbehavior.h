@@ -26,6 +26,7 @@ public:
         std::size_t maxEntries = 0;
         std::size_t activeKeys = 0;
         std::size_t pendingExpiredKeys = 0;
+        unsigned long long evictedKeys = 0;
     };
 
     // Fast-path entry point called from RootkitAnalyzer::analyze.

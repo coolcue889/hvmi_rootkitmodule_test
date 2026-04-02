@@ -158,61 +158,51 @@ IntWinPreProcessException(
 
 
 static void
-IntWinFillRegsFromExceptionInfo(
-    _In_ void const *TrapFrame,
+IntWinFillRegsFromTrap64(
+    _In_ KTRAP_FRAME64 const *tf,
     _In_opt_ KEXCEPTION_FRAME64 const *ExFrame,
     _Out_ IG_ARCH_REGS *Regs
     )
-///
-/// @brief      Reads the guest registers available inside the guest exception information structures
-///
-/// @param[in]  TrapFrame   The guest trap frame. #KTRAP_FRAME64 for 64-bit kernels, #KTRAP_FRAME32 for 32-bit
-///                         kernels
-/// @param[in]  ExFrame     The exception frame structure. Needed only for 64-bit kernels.
-/// @param[out] Regs        The reigster values
-///
 {
-    if (gGuest.Guest64)
+    Regs->Rax = tf->Rax;
+    Regs->Rcx = tf->Rcx;
+    Regs->Rdx = tf->Rdx;
+    Regs->Rbx = tf->Rbx;
+    Regs->Rsp = tf->Rsp;
+    Regs->Rbp = tf->Rbp;
+    Regs->Rsi = tf->Rsi;
+    Regs->Rdi = tf->Rdi;
+    Regs->R8  = tf->R8;
+    Regs->R9  = tf->R9;
+    Regs->R10 = tf->R10;
+    Regs->R11 = tf->R11;
+
+    if (ExFrame)
     {
-        KTRAP_FRAME64 const *tf = TrapFrame;
-
-        Regs->Rax = tf->Rax;
-        Regs->Rcx = tf->Rcx;
-        Regs->Rdx = tf->Rdx;
-        Regs->Rbx = tf->Rbx;
-        Regs->Rsp = tf->Rsp;
-        Regs->Rbp = tf->Rbp;
-        Regs->Rsi = tf->Rsi;
-        Regs->Rdi = tf->Rdi;
-        Regs->R8 = tf->R8;
-        Regs->R9 = tf->R9;
-        Regs->R10 = tf->R10;
-        Regs->R11 = tf->R11;
-
-        if (ExFrame)
-        {
-            Regs->R12 = ExFrame->R12;
-            Regs->R13 = ExFrame->R13;
-            Regs->R14 = ExFrame->R14;
-            Regs->R15 = ExFrame->R15;
-        }
-
-        Regs->Flags = tf->EFlags;
+        Regs->R12 = ExFrame->R12;
+        Regs->R13 = ExFrame->R13;
+        Regs->R14 = ExFrame->R14;
+        Regs->R15 = ExFrame->R15;
     }
-    else
-    {
-        KTRAP_FRAME32 const *tf = TrapFrame;
 
-        Regs->Rax = tf->Eax;
-        Regs->Rcx = tf->Ecx;
-        Regs->Rdx = tf->Edx;
-        Regs->Rbx = tf->Ebx;
-        Regs->Rsp = tf->HardwareEsp;
-        Regs->Rbp = tf->Ebp;
-        Regs->Rsi = tf->Esi;
-        Regs->Rdi = tf->Edi;
-        Regs->Flags = tf->EFlags;
-    }
+    Regs->Flags = tf->EFlags;
+}
+
+static void
+IntWinFillRegsFromTrap32(
+    _In_ KTRAP_FRAME32 const *tf,
+    _Out_ IG_ARCH_REGS *Regs
+    )
+{
+    Regs->Rax   = tf->Eax;
+    Regs->Rcx   = tf->Ecx;
+    Regs->Rdx   = tf->Edx;
+    Regs->Rbx   = tf->Ebx;
+    Regs->Rsp   = tf->HardwareEsp;
+    Regs->Rbp   = tf->Ebp;
+    Regs->Rsi   = tf->Esi;
+    Regs->Rdi   = tf->Edi;
+    Regs->Flags = tf->EFlags;
 }
 
 
@@ -291,7 +281,7 @@ IntWinCrashHandleDepViolation(
         }
 
         // Reconstruct the context
-        IntWinFillRegsFromExceptionInfo(&tf, &ef, &regs);
+        IntWinFillRegsFromTrap64(&tf, &ef, &regs);
         regs.Rip = pEr->ExceptionAddress;
         regs.Cr3 = gVcpu->Regs.Cr3;
 
@@ -326,7 +316,7 @@ IntWinCrashHandleDepViolation(
         // The exception frame is not needed on 32-bit guests
 
         // Reconstruct the context
-        IntWinFillRegsFromExceptionInfo(&tf, NULL, &regs);
+        IntWinFillRegsFromTrap32(&tf, &regs);
         regs.Rip = pEr->ExceptionAddress;
         regs.Cr3 = gVcpu->Regs.Cr3;
 

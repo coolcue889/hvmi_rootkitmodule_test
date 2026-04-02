@@ -29,7 +29,7 @@ static QWORD   gModExecScanEnd   = 0;
 static QWORD   gModExecScanCur   = 0;
 static BOOLEAN gModExecScanActive = FALSE;
 
-#define LIX_RK_MODULE_EXEC_SCAN_ENABLED       0       // 暂时关闭 exec_scan 在 CV‑4 中的可执行页补充
+#define LIX_RK_MODULE_EXEC_SCAN_ENABLED       1       // 启用 exec_scan，补充 CV-4/CV-2 的可执行页视图覆盖
 #define LIX_RK_MODULE_EXEC_PAGES_PER_ROUND   1024u   // 每轮最多扫描页数（约 4MB）
 #ifndef LIX_MODULE_MAP_START
 #define LIX_MODULE_MAP_START    0xffffffffa0000000ULL
@@ -101,6 +101,20 @@ IntLixRkProcessCollectCallback(
         }
     }
 
+    for (DWORD i = 0; i < ctx->Views->PhysicalCount; i++)
+    {
+        LIX_RK_PROCESS_ENTRY *existing = &ctx->Views->Physical[i];
+        if (existing->TaskGva == Task->Gva)
+        {
+            existing->Pid        = Task->Pid;
+            existing->Tgid       = Task->Tgid;
+            existing->Cr3        = Task->Cr3;
+            existing->KernelMode = Task->KernelMode ? TRUE : FALSE;
+            existing->Source    |= 0x01;   // 标记为来自生命周期视图（gLixTasks）
+            return INT_STATUS_SUCCESS;
+        }
+    }
+
     if (ctx->Views->PhysicalCount >= ctx->Capacity)
     {
         // Should not happen under normal circumstances; we just stop collecting.
@@ -115,6 +129,63 @@ IntLixRkProcessCollectCallback(
     entry->Cr3        = Task->Cr3;
     entry->KernelMode = Task->KernelMode ? TRUE : FALSE;
     entry->Source    |= 0x01;   // 标记为来自生命周期视图（gLixTasks）
+
+    return INT_STATUS_SUCCESS;
+}
+
+static INTSTATUS
+IntLixRkProcessLogicalCollectFromInternalCallback(
+    _In_ LIX_TASK_OBJECT *Task
+    )
+{
+    LIX_RK_PROCESS_BUILD_CTX *ctx = &gProcBuildCtx;
+
+    if (NULL == ctx->Views || NULL == ctx->Views->Logical)
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    // Optional scoped filter: only keep the requested PID/TGID/task.
+    if (!IntLixRkScopeIsEmpty(ctx->Scope) && ctx->Scope->Type == lixRkScopeProcess)
+    {
+        const LIX_RK_SCAN_SCOPE *s = ctx->Scope;
+        if (s->Process.TaskGva != 0 && Task->Gva != s->Process.TaskGva)
+        {
+            return INT_STATUS_SUCCESS;
+        }
+
+        if (s->Process.Pid != 0)
+        {
+            const DWORD want = s->Process.Pid;
+            if (Task->Pid != want && Task->Tgid != want)
+            {
+                return INT_STATUS_SUCCESS;
+            }
+        }
+    }
+
+    for (DWORD i = 0; i < ctx->Views->LogicalCount; i++)
+    {
+        if (ctx->Views->Logical[i].TaskGva == Task->Gva)
+        {
+            return INT_STATUS_SUCCESS;
+        }
+    }
+
+    if (ctx->Views->LogicalCount >= ctx->Capacity)
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    LIX_RK_PROCESS_ENTRY *entry = &ctx->Views->Logical[ctx->Views->LogicalCount++];
+    memzero(entry, sizeof(*entry));
+
+    entry->TaskGva    = Task->Gva;
+    entry->Pid        = Task->Pid;
+    entry->Tgid       = Task->Tgid;
+    entry->Cr3        = Task->Cr3;
+    entry->KernelMode = Task->KernelMode ? TRUE : FALSE;
+    entry->Source     = 0x01;
 
     return INT_STATUS_SUCCESS;
 }
@@ -574,97 +645,43 @@ IntLixRkBuildProcessViews(
     }
 
     *Views = NULL;
-    const LIX_RK_SCAN_SCOPE *scope = IntLixRkScopeIsEmpty(Scope) ? NULL : Scope;
 
-    LIX_RK_PROCESS_VIEWS *views = HpAllocWithTag(sizeof(*views), IC_TAG_ALLOC);
-    if (NULL == views)
+    LIX_RK_PROCESS_VIEWS *views = NULL;
+    INTSTATUS status = IntLixRkInitProcessViews(&views, Scope);
+    if (!INT_SUCCESS(status))
     {
-        return INT_STATUS_INSUFFICIENT_RESOURCES;
+        return status;
     }
 
-    memzero(views, sizeof(*views));
+    LIX_TASK_ITER_CURSOR cursor;
+    memzero(&cursor, sizeof(cursor));
 
-    // Allocate an upper‑bound buffer for logical entries; physical view will
-    // reuse the same buffer for now.
-    views->Logical = HpAllocWithTag(sizeof(LIX_RK_PROCESS_ENTRY) * LIX_PROCESSES_MAX_COUNT, IC_TAG_ALLOC);
-    if (NULL == views->Logical)
+    BOOLEAN completed = FALSE;
+    do
     {
-        HpFreeAndNullWithTag(&views, IC_TAG_ALLOC);
-        return INT_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    views->Physical = HpAllocWithTag(sizeof(LIX_RK_PROCESS_ENTRY) * LIX_PROCESSES_MAX_COUNT, IC_TAG_ALLOC);
-    if (NULL == views->Physical)
-    {
-        HpFreeAndNullWithTag(&views->Logical, IC_TAG_ALLOC);
-        HpFreeAndNullWithTag(&views, IC_TAG_ALLOC);
-        return INT_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    gProcBuildCtx.Views    = views;
-    gProcBuildCtx.Capacity = LIX_PROCESSES_MAX_COUNT;
-    gProcBuildCtx.Scope    = scope;
-
-    //
-    // 1) Logical view: enumerate the real guest task list starting
-    //    from init_task and following the tasks list + thread lists.
-    //
-    INTSTATUS status = IntLixTaskIterateGuestTasks(IntLixRkProcessGuestCollectCallback, 0);
-
-    // Reset context regardless of the result.
-    gProcBuildCtx.Views    = NULL;
-    gProcBuildCtx.Capacity = 0;
-    gProcBuildCtx.Scope    = NULL;
+        status = IntLixRkProcessViewsCollectPhysicalPaged(views,
+                                                          LIX_PROCESSES_MAX_COUNT,
+                                                          &cursor,
+                                                          &completed,
+                                                          Scope);
+    } while (INT_SUCCESS(status) && !completed);
 
     if (!INT_SUCCESS(status))
     {
         IntLixRkFreeProcessViews(&views);
         return status;
     }
-
-    //
-    // 2) Physical view: reuse introcore's internal task cache
-    //    (gLixTasks) as the "who we still track" set, then augment
-    //    it with a lightweight runqueue snapshot (current task on
-    //    each CPU).
-    //
-    gProcBuildCtx.Views    = views;
-    gProcBuildCtx.Capacity = LIX_PROCESSES_MAX_COUNT;
-    gProcBuildCtx.Scope    = scope;
-
-    status = IntLixTaskIterateTasks(IntLixRkProcessCollectCallback);
-
-    gProcBuildCtx.Views    = NULL;
-    gProcBuildCtx.Capacity = 0;
-    gProcBuildCtx.Scope    = NULL;
-
-    if (!INT_SUCCESS(status))
-    {
-        IntLixRkFreeProcessViews(&views);
-        return status;
-    }
-
-    IntLixRkProcessAugmentPhysicalWithRunqueue(views, scope);
 
     *Views = views;
-
     return INT_STATUS_SUCCESS;
 }
 
 INTSTATUS
-IntLixRkBuildProcessViewsPaged(
+IntLixRkInitProcessViews(
     _Out_ LIX_RK_PROCESS_VIEWS **Views,
-    _In_ DWORD MaxTasks,
-    _Inout_ LIX_TASK_ITER_CURSOR *Cursor,
-    _Out_opt_ BOOLEAN *Completed,
     _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
     )
 {
-    if (!gLixRkPagingEnabled)
-    {
-        return IntLixRkBuildProcessViews(Views, Scope);
-    }
-
     if (NULL == Views)
     {
         return INT_STATUS_INVALID_PARAMETER_1;
@@ -700,9 +717,6 @@ IntLixRkBuildProcessViewsPaged(
     gProcBuildCtx.Capacity = LIX_PROCESSES_MAX_COUNT;
     gProcBuildCtx.Scope    = scope;
 
-    //
-    // 1) Logical view: 枚举部分 tasklist (基于游标)。
-    //
     INTSTATUS status = IntLixTaskIterateGuestTasks(IntLixRkProcessGuestCollectCallback, 0);
 
     gProcBuildCtx.Views    = NULL;
@@ -715,18 +729,55 @@ IntLixRkBuildProcessViewsPaged(
         return status;
     }
 
-    //
-    // 2) Physical view: 使用分页版本的内部任务缓存 + runqueue。
-    //
-    gProcBuildCtx.Views    = views;
+    *Views = views;
+    return INT_STATUS_SUCCESS;
+}
+
+INTSTATUS
+IntLixRkProcessViewsCollectPhysicalPaged(
+    _Inout_ LIX_RK_PROCESS_VIEWS *Views,
+    _In_ DWORD MaxTasks,
+    _Inout_ LIX_TASK_ITER_CURSOR *Cursor,
+    _Out_opt_ BOOLEAN *Completed,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    )
+{
+    if (NULL == Views)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    if (0 == MaxTasks)
+    {
+        return INT_STATUS_INVALID_PARAMETER_2;
+    }
+
+    if (NULL != Completed)
+    {
+        *Completed = FALSE;
+    }
+
+    const LIX_RK_SCAN_SCOPE *scope = IntLixRkScopeIsEmpty(Scope) ? NULL : Scope;
+
+    gProcBuildCtx.Views    = Views;
     gProcBuildCtx.Capacity = LIX_PROCESSES_MAX_COUNT;
     gProcBuildCtx.Scope    = scope;
 
     BOOLEAN completed = FALSE;
-    status = IntLixTaskIterateTasksPaged(IntLixRkProcessCollectCallback,
-                                         MaxTasks,
-                                         Cursor,
-                                         &completed);
+    INTSTATUS status;
+
+    if (!gLixRkPagingEnabled || NULL == Cursor)
+    {
+        status = IntLixTaskIterateTasks(IntLixRkProcessCollectCallback);
+        completed = TRUE;
+    }
+    else
+    {
+        status = IntLixTaskIterateTasksPaged(IntLixRkProcessCollectCallback,
+                                             MaxTasks,
+                                             Cursor,
+                                             &completed);
+    }
 
     gProcBuildCtx.Views    = NULL;
     gProcBuildCtx.Capacity = 0;
@@ -734,15 +785,57 @@ IntLixRkBuildProcessViewsPaged(
 
     if (!INT_SUCCESS(status))
     {
-        IntLixRkFreeProcessViews(&views);
         return status;
     }
 
-    IntLixRkProcessAugmentPhysicalWithRunqueue(views, scope);
+    if (completed)
+    {
+        IntLixRkProcessAugmentPhysicalWithRunqueue(Views, scope);
+    }
 
     if (NULL != Completed)
     {
         *Completed = completed;
+    }
+
+    return INT_STATUS_SUCCESS;
+}
+
+INTSTATUS
+IntLixRkBuildProcessViewsPaged(
+    _Out_ LIX_RK_PROCESS_VIEWS **Views,
+    _In_ DWORD MaxTasks,
+    _Inout_ LIX_TASK_ITER_CURSOR *Cursor,
+    _Out_opt_ BOOLEAN *Completed,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    )
+{
+    if (!gLixRkPagingEnabled)
+    {
+        return IntLixRkBuildProcessViews(Views, Scope);
+    }
+
+    if (NULL == Views)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    LIX_RK_PROCESS_VIEWS *views = NULL;
+    INTSTATUS status = IntLixRkInitProcessViews(&views, Scope);
+    if (!INT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    status = IntLixRkProcessViewsCollectPhysicalPaged(views,
+                                                      MaxTasks,
+                                                      Cursor,
+                                                      Completed,
+                                                      Scope);
+    if (!INT_SUCCESS(status))
+    {
+        IntLixRkFreeProcessViews(&views);
+        return status;
     }
 
     *Views = views;
@@ -761,11 +854,10 @@ IntLixRkBuildProcessViewsPagedLogicalOnly(
 {
     if (!gLixRkPagingEnabled)
     {
-        return IntLixRkBuildProcessViews(Views, Scope);
+        // Keep this API logical-only even when paging is disabled.
+        MaxTasks = LIX_PROCESSES_MAX_COUNT;
+        Cursor = NULL;
     }
-
-    UNREFERENCED_PARAMETER(MaxTasks);
-    UNREFERENCED_PARAMETER(Cursor);
 
     if (NULL == Views)
     {
@@ -796,8 +888,20 @@ IntLixRkBuildProcessViewsPagedLogicalOnly(
     gProcBuildCtx.Capacity = LIX_PROCESSES_MAX_COUNT;
     gProcBuildCtx.Scope    = scope;
 
-    // 仅逻辑视图: 分页枚举 guest tasklist。
-    INTSTATUS status = IntLixTaskIterateGuestTasks(IntLixRkProcessGuestCollectCallback, 0);
+    BOOLEAN completed = FALSE;
+    INTSTATUS status;
+    if (NULL == Cursor)
+    {
+        status = IntLixTaskIterateTasks(IntLixRkProcessLogicalCollectFromInternalCallback);
+        completed = TRUE;
+    }
+    else
+    {
+        status = IntLixTaskIterateTasksPaged(IntLixRkProcessLogicalCollectFromInternalCallback,
+                                             MaxTasks,
+                                             Cursor,
+                                             &completed);
+    }
 
     gProcBuildCtx.Views    = NULL;
     gProcBuildCtx.Capacity = 0;
@@ -809,10 +913,9 @@ IntLixRkBuildProcessViewsPagedLogicalOnly(
         return status;
     }
 
-    // Physical 为空, LogicalCount 已填充。
     if (NULL != Completed)
     {
-        *Completed = TRUE;
+        *Completed = completed;
     }
 
     *Views = views;
@@ -925,7 +1028,9 @@ IntLixRkFreeProcessViews(
 
 // 上限: 单轮 CV‑7 扫描中最多跟踪的 sock 数量。真实系统中活跃 socket 通常远低于该值；
 // 达到上限时后续 socket 将被静默截断，以防止异常负载导致内存/时间开销失控。
-#define LIX_RK_SOCKETS_MAX_COUNT   65536u
+// 注: 该值越大，构建/排序差集的最坏开销越高；为降低 CV‑7 对网络/IPC 微基准的干扰，
+// 默认取一个更保守的上限。
+#define LIX_RK_SOCKETS_MAX_COUNT   16384u
 
 typedef struct _LIX_RK_SOCKET_BUILD_CTX
 {
@@ -972,6 +1077,7 @@ IntLixRkFdSockCacheLookup(
     }
 
     const QWORD now = gGuest.TimerCalls;
+    const QWORD ttlTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_FD_SOCKET_CACHE_TTL;
 
     for (DWORD i = 0; i < LIX_RK_FD_SOCKET_CACHE_SIZE; i++)
     {
@@ -980,7 +1086,7 @@ IntLixRkFdSockCacheLookup(
         {
             continue;
         }
-        if (now - e->LastTick > LIX_RK_FD_SOCKET_CACHE_TTL)
+        if (now - e->LastTick > ttlTicks)
         {
             e->Valid = FALSE;
             continue;
@@ -1010,6 +1116,7 @@ IntLixRkFdSockCacheStore(
     )
 {
     const QWORD now = gGuest.TimerCalls;
+    const QWORD ttlTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_FD_SOCKET_CACHE_TTL;
     DWORD freeIndex = (DWORD)-1;
     DWORD oldestIndex = 0;
     QWORD oldestTick = (QWORD)-1;
@@ -1025,7 +1132,7 @@ IntLixRkFdSockCacheStore(
             }
             continue;
         }
-        if (now - e->LastTick > LIX_RK_FD_SOCKET_CACHE_TTL)
+        if (now - e->LastTick > ttlTicks)
         {
             e->Valid = FALSE;
             if ((DWORD)-1 == freeIndex)
@@ -1279,25 +1386,25 @@ IntLixRkSocketCollectFromTaskFdsRaw(
     status = IntKernVirtMemFetchQword(Task->Gva + LIX_FIELD(TaskStruct, Files), &files);
     if (!INT_SUCCESS(status) || !IS_KERNEL_POINTER_LIX(files))
     {
-        return status;
+        return INT_STATUS_SUCCESS;
     }
 
     status = IntKernVirtMemFetchQword(files + LIX_FIELD(Files, Fdt), &fdt);
     if (!INT_SUCCESS(status) || !IS_KERNEL_POINTER_LIX(fdt))
     {
-        return status;
+        return INT_STATUS_SUCCESS;
     }
 
     status = IntKernVirtMemFetchDword(fdt + LIX_FIELD(FdTable, MaxFds), &maxFds);
     if (!INT_SUCCESS(status))
     {
-        return status;
+        return INT_STATUS_SUCCESS;
     }
 
     status = IntKernVirtMemFetchQword(fdt + LIX_FIELD(FdTable, Fd), &fdArray);
     if (!INT_SUCCESS(status) || !IS_KERNEL_POINTER_LIX(fdArray))
     {
-        return status;
+        return INT_STATUS_SUCCESS;
     }
 
     maxFds = MIN(maxFds, LIX_FDTABLE_MAX_FDS_CAP);
@@ -1316,7 +1423,7 @@ IntLixRkSocketCollectFromTaskFdsRaw(
         status = IntKernVirtMemFetchQword(fdArray + iFd * sizeof(QWORD), &file);
         if (!INT_SUCCESS(status))
         {
-            return status;
+            break;
         }
 
         if (!IS_KERNEL_POINTER_LIX(file))
@@ -1503,9 +1610,10 @@ IntLixRkSocketCollectFromTcpHashinfo(
 
     QWORD bucketCount = (QWORD)ehashMask + 1ull;
     const QWORD maxBucketCount = 1ull << 20; // 防御性上限，避免异常值导致长时间扫描。
-    if (bucketCount > maxBucketCount)
+    // tcp ehash buckets are expected to be a power-of-two (mask+1); treat abnormal values as invalid offsets/data.
+    if ((bucketCount & (bucketCount - 1ull)) != 0 || bucketCount > maxBucketCount)
     {
-        bucketCount = maxBucketCount;
+        return;
     }
 
     const DWORD maxNodesPerBucket = 4096; // 防御性限制
@@ -1537,6 +1645,11 @@ IntLixRkSocketCollectFromTcpHashinfo(
         while (0 != node && 0 == (node & 1ull))   // hlist_nulls 链的终止节点通常携带标记位
         {
             if (Views->LogicalCount >= Capacity || nodesVisited >= maxNodesPerBucket)
+            {
+                break;
+            }
+
+            if (!IS_KERNEL_POINTER_LIX(node))
             {
                 break;
             }
@@ -1618,9 +1731,9 @@ IntLixRkSocketCollectFromUdpTable(
 
     QWORD bucketCount = (QWORD)hashMask + 1ull;
     const QWORD maxBucketCount = 1ull << 20;
-    if (bucketCount > maxBucketCount)
+    if ((bucketCount & (bucketCount - 1ull)) != 0 || bucketCount > maxBucketCount)
     {
-        bucketCount = maxBucketCount;
+        return;
     }
 
     const DWORD maxNodesPerBucket = 4096;
@@ -1664,6 +1777,11 @@ IntLixRkSocketCollectFromUdpTable(
                 break;
             }
 
+            if (!IS_KERNEL_POINTER_LIX(node))
+            {
+                break;
+            }
+
             QWORD sockGva = node - (QWORD)offSkcNode;
             IntLixRkSocketAppend(Views->Logical,
                                  &Views->LogicalCount,
@@ -1683,6 +1801,116 @@ IntLixRkSocketCollectFromUdpTable(
             nodesVisited++;
         }
     }
+}
+
+
+INTSTATUS
+IntLixRkInitSocketViews(
+    _Out_ LIX_RK_SOCKET_VIEWS **Views,
+    _In_ BOOLEAN IncludeLogical
+    )
+{
+    if (NULL == Views)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    *Views = NULL;
+
+    LIX_RK_SOCKET_VIEWS *views = HpAllocWithTag(sizeof(*views), IC_TAG_ALLOC);
+    if (NULL == views)
+    {
+        return INT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    memzero(views, sizeof(*views));
+
+    if (IncludeLogical)
+    {
+        views->Logical = HpAllocWithTag(sizeof(LIX_RK_SOCKET_ENTRY) * LIX_RK_SOCKETS_MAX_COUNT, IC_TAG_ALLOC);
+        if (NULL == views->Logical)
+        {
+            HpFreeAndNullWithTag(&views, IC_TAG_ALLOC);
+            return INT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    else
+    {
+        views->Logical = NULL;
+    }
+
+    views->Physical = HpAllocWithTag(sizeof(LIX_RK_SOCKET_ENTRY) * LIX_RK_SOCKETS_MAX_COUNT, IC_TAG_ALLOC);
+    if (NULL == views->Physical)
+    {
+        if (NULL != views->Logical)
+        {
+            HpFreeAndNullWithTag(&views->Logical, IC_TAG_ALLOC);
+        }
+        HpFreeAndNullWithTag(&views, IC_TAG_ALLOC);
+        return INT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    views->LogicalCount  = 0;
+    views->PhysicalCount = 0;
+
+    if (IncludeLogical)
+    {
+        // Build View A once (best-effort). View B is collected later (paged) by the caller.
+        IntLixRkSocketCollectFromTcpHashinfo(views, LIX_RK_SOCKETS_MAX_COUNT);
+        IntLixRkSocketCollectFromUdpTable(views, LIX_RK_SOCKETS_MAX_COUNT);
+    }
+
+    *Views = views;
+    return INT_STATUS_SUCCESS;
+}
+
+
+INTSTATUS
+IntLixRkSocketViewsCollectPhysicalPaged(
+    _Inout_ LIX_RK_SOCKET_VIEWS *Views,
+    _In_ DWORD MaxTasks,
+    _Inout_ LIX_TASK_ITER_CURSOR *TaskCursor,
+    _Out_opt_ BOOLEAN *Completed,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    )
+{
+    if (NULL == Views || NULL == Views->Physical)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    if (0 == MaxTasks)
+    {
+        return INT_STATUS_INVALID_PARAMETER_2;
+    }
+
+    if (NULL != Completed)
+    {
+        *Completed = FALSE;
+    }
+
+    const LIX_RK_SCAN_SCOPE *scope = IntLixRkScopeIsEmpty(Scope) ? NULL : Scope;
+
+    gSockBuildCtx.Views    = Views;
+    gSockBuildCtx.Capacity = LIX_RK_SOCKETS_MAX_COUNT;
+    gSockBuildCtx.Scope    = scope;
+
+    BOOLEAN completed = FALSE;
+    INTSTATUS status = IntLixTaskIterateTasksPaged(IntLixRkSocketCollectFromTaskFdsRaw,
+                                                   MaxTasks,
+                                                   TaskCursor,
+                                                   &completed);
+
+    gSockBuildCtx.Views    = NULL;
+    gSockBuildCtx.Capacity = 0;
+    gSockBuildCtx.Scope    = NULL;
+
+    if (NULL != Completed)
+    {
+        *Completed = completed;
+    }
+
+    return status;
 }
 
 
@@ -1740,6 +1968,60 @@ IntLixRkBuildSocketViews(
     // 构建逻辑视图: 协议哈希表中所有 sock。
     IntLixRkSocketCollectFromTcpHashinfo(views, LIX_RK_SOCKETS_MAX_COUNT);
     IntLixRkSocketCollectFromUdpTable(views, LIX_RK_SOCKETS_MAX_COUNT);
+
+    gSockBuildCtx.Views    = NULL;
+    gSockBuildCtx.Capacity = 0;
+    gSockBuildCtx.Scope    = NULL;
+
+    *Views = views;
+
+    return INT_STATUS_SUCCESS;
+}
+
+INTSTATUS
+IntLixRkBuildSocketViewsPhysicalOnly(
+    _Out_ LIX_RK_SOCKET_VIEWS **Views,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    )
+{
+    if (NULL == Views)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    *Views = NULL;
+    const LIX_RK_SCAN_SCOPE *scope = IntLixRkScopeIsEmpty(Scope) ? NULL : Scope;
+
+    LIX_RK_SOCKET_VIEWS *views = HpAllocWithTag(sizeof(*views), IC_TAG_ALLOC);
+    if (NULL == views)
+    {
+        return INT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    memzero(views, sizeof(*views));
+
+    // Physical-only builder: only allocate the FD-based view.
+    views->Logical      = NULL;
+    views->LogicalCount = 0;
+
+    views->Physical = HpAllocWithTag(sizeof(LIX_RK_SOCKET_ENTRY) * LIX_RK_SOCKETS_MAX_COUNT, IC_TAG_ALLOC);
+    if (NULL == views->Physical)
+    {
+        HpFreeAndNullWithTag(&views, IC_TAG_ALLOC);
+        return INT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    views->PhysicalCount = 0;
+
+    gSockBuildCtx.Views    = views;
+    gSockBuildCtx.Capacity = LIX_RK_SOCKETS_MAX_COUNT;
+    gSockBuildCtx.Scope    = scope;
+
+    INTSTATUS status = IntLixTaskIterateTasks(IntLixRkSocketCollectFromTaskFdsRaw);
+    if (!INT_SUCCESS(status))
+    {
+        WARNING("[LIX-RK] IntLixTaskIterateTasks for socket truth FD view failed: 0x%08x\n", status);
+    }
 
     gSockBuildCtx.Views    = NULL;
     gSockBuildCtx.Capacity = 0;
@@ -1866,6 +2148,28 @@ typedef struct _LIX_RK_MODULE_BUILD_CTX
 } LIX_RK_MODULE_BUILD_CTX;
 
 static LIX_RK_MODULE_BUILD_CTX gModBuildCtx = { 0 };
+
+static INTSTATUS
+IntLixRkModuleSysfsPopulateView(
+    _Inout_ LIX_RK_MODULE_VIEWS *Views,
+    _In_ DWORD Capacity,
+    _In_opt_ const LIX_RK_SCAN_SCOPE *Scope
+    )
+{
+    if (NULL == Views || NULL == Views->Sysfs)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    Views->SysfsCount = 0;
+
+    // NOTE: The sysfs module_kset (kobject list) view needs additional CAMI offsets
+    // (e.g. kobject.entry, module_kobject.mod) which are not plumbed in this tree yet.
+    // Keep this view disabled to avoid build breaks on older/partial CAMI definitions.
+    (void)Capacity;
+    (void)Scope;
+    return INT_STATUS_NOT_SUPPORTED;
+}
 
 
 static INTSTATUS
@@ -2159,6 +2463,15 @@ IntLixRkBuildModuleViews(
         return INT_STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    views->Sysfs = HpAllocWithTag(sizeof(LIX_RK_MODULE_ENTRY) * kMaxModules, IC_TAG_ALLOC);
+    if (NULL == views->Sysfs)
+    {
+        HpFreeAndNullWithTag(&views->Physical, IC_TAG_ALLOC);
+        HpFreeAndNullWithTag(&views->Logical, IC_TAG_ALLOC);
+        HpFreeAndNullWithTag(&views, IC_TAG_ALLOC);
+        return INT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     gModBuildCtx.Views    = views;
     gModBuildCtx.Capacity = kMaxModules;
     gModBuildCtx.Scope    = scope;
@@ -2219,15 +2532,21 @@ IntLixRkBuildModuleViews(
     const DWORD physDetourAdded = afterPhysDetourCount - beforePhysDetourCount;
     const DWORD execScanAdded   = afterExecScanCount - beforeExecScanCount;
 
+    // 5) sysfs 视图: module_kset 下的 kobject 列表（第三视图，增强 CV-4 论证力度）。
+    INTSTATUS statusSysfs = IntLixRkModuleSysfsPopulateView(views, kMaxModules, scope);
+
     LOG("[LIX-RK] CV-4 build module views: logical=%u (status=0x%08x) "
-        "physical=%u (drivers=%u phys_detour_add=%u exec_scan_add=%u exec_scan_active=%u)\n",
+        "physical=%u (drivers=%u phys_detour_add=%u exec_scan_add=%u exec_scan_active=%u) "
+        "sysfs=%u (status=0x%08x)\n",
         logicalCount,
         statusLogical,
         views->PhysicalCount,
         physicalDriversCount,
         physDetourAdded,
         execScanAdded,
-        IntLixRkModuleExecScanInProgress() ? 1u : 0u);
+        IntLixRkModuleExecScanInProgress() ? 1u : 0u,
+        views->SysfsCount,
+        statusSysfs);
 
     *Views = views;
 
@@ -2255,6 +2574,11 @@ IntLixRkFreeModuleViews(
     if (views->Physical)
     {
         HpFreeAndNullWithTag(&views->Physical, IC_TAG_ALLOC);
+    }
+
+    if (views->Sysfs)
+    {
+        HpFreeAndNullWithTag(&views->Sysfs, IC_TAG_ALLOC);
     }
 
     HpFreeAndNullWithTag(Views, IC_TAG_ALLOC);

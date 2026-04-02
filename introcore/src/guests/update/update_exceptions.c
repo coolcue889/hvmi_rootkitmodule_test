@@ -13,6 +13,25 @@
 #include "guests.h"
 #include "utils.h"
 
+// Local bounded strlen to avoid fortify false-positives on packed blobs.
+static __forceinline size_t
+IntUpdateBoundedStrnlen(
+    _In_reads_bytes_(maxLen) const char *s,
+    _In_ size_t maxLen
+    )
+{
+    size_t i;
+    for (i = 0; i < maxLen; i++)
+    {
+        if (s[i] == '\0')
+        {
+            break;
+        }
+    }
+
+    return i;
+}
+
 /// Validate that an object fits inside the exception buffer.
 #define UPDATE_VALIDATE_FILE_SIZE       0x1
 /// Validate the size of the exception header.
@@ -560,7 +579,10 @@ IntUpdateAddUserExceptionGlob(
     }
 
     pOriginatorName = UpdateException->OriginatorNameGlob;
-    originatorNameLen = strlen_s(pOriginatorName, MIN((DWORD)EXCEPTION_UM_GLOB_LENGTH, remainingSize)) + 1;
+    size_t maxOriginLen = remainingSize < (EXCEPTION_UM_GLOB_LENGTH - 1)
+                              ? remainingSize
+                              : (EXCEPTION_UM_GLOB_LENGTH - 1);
+    originatorNameLen = IntUpdateBoundedStrnlen(pOriginatorName, maxOriginLen) + 1;
     size += (DWORD)originatorNameLen;
     remainingSize -= (DWORD)originatorNameLen;
 
@@ -582,7 +604,10 @@ IntUpdateAddUserExceptionGlob(
     }
 
     pVictimName = pOriginatorName + originatorNameLen;
-    victimNameLen = strlen_s(pVictimName, MIN((DWORD)EXCEPTION_UM_GLOB_LENGTH, remainingSize)) + 1;
+    size_t maxVictimLen = remainingSize < (EXCEPTION_UM_GLOB_LENGTH - 1)
+                              ? remainingSize
+                              : (EXCEPTION_UM_GLOB_LENGTH - 1);
+    victimNameLen = IntUpdateBoundedStrnlen(pVictimName, maxVictimLen) + 1;
     size += (DWORD)victimNameLen;
     remainingSize -= (DWORD)victimNameLen;
 
@@ -604,7 +629,10 @@ IntUpdateAddUserExceptionGlob(
     }
 
     pProcName = pVictimName + victimNameLen;
-    procNameLen = strlen_s(pProcName, MIN((DWORD)EXCEPTION_UM_GLOB_LENGTH, remainingSize)) + 1;
+    size_t maxProcLen = remainingSize < (EXCEPTION_UM_GLOB_LENGTH - 1)
+                            ? remainingSize
+                            : (EXCEPTION_UM_GLOB_LENGTH - 1);
+    procNameLen = IntUpdateBoundedStrnlen(pProcName, maxProcLen) + 1;
     size += (DWORD)procNameLen;
 
     if (procNameLen <= 1)

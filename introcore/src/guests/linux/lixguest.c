@@ -12,6 +12,7 @@
 #include "lixidt.h"
 #include "lixkernel.h"
 #include "lixmm.h"
+#include "lixeptopt.h"
 #include "lixvdso.h"
 #include "msr_protection.h"
 #include "dtr_protection.h"
@@ -48,6 +49,11 @@ DWORD gLinuxDistSigsCount = 0;
 
 /// The max value of 'kaiser_enabled_pcp' offset (the maximum observed was 0xD040 on CentOS - kernel 3.10)
 #define LIX_KAISER_ENABLED_PCP_OFFSET_CAP   0xE000UL
+
+// Dedicated family for guest-internal detour/agent memory guards.
+// Keep STRICT by default on daemon side to avoid changing protection semantics implicitly.
+#define LIX_GUEST_EPT_OPT_FAMILY_INTERNAL_GUARD 5U
+#define LIX_GUEST_EPT_OPT_MODE_STRICT           0U
 
 
 static void
@@ -1527,7 +1533,7 @@ IntLixPatchHandler(
             pOriginatorDrv = (0 != callerRip) ? IntDriverFindByAddress(callerRip) : NULL;
         }
 
-        IntLixRootkitOnTracePatch(pDriver, pOriginatorDrv, patchGva, length, isFtrace);
+        IntLixRootkitOnTracePatch(pDriver, pOriginatorDrv, patchGva, length, callerRip, isFtrace);
     }
 
     status = IntKernVirtMemRead(address, length, ActivePatch->Data, NULL);
@@ -1538,7 +1544,11 @@ IntLixPatchHandler(
     }
 
     ActivePatch->Gva = patchGva;
+    ActivePatch->Gpa = 0;
     ActivePatch->Length = length;
+
+    // Best-effort: allow matching text-poke writes even when the guest patches via an alias mapping (same GPA).
+    (void)IntTranslateVirtualAddress(patchGva, gGuest.Mm.SystemCr3, &ActivePatch->Gpa);
 
     ActivePatch->IsDetour = IntDetIsPtrInRelocatedCode(patchGva, &ActivePatch->DetourTag);
 
@@ -1609,7 +1619,10 @@ IntLixJumpLabelHandler(
     }
 
     pActivePatch->Gva = gva;
+    pActivePatch->Gpa = 0;
     pActivePatch->Length = 5;
+
+    (void)IntTranslateVirtualAddress(gva, gGuest.Mm.SystemCr3, &pActivePatch->Gpa);
 
     return INT_STATUS_SUCCESS;
 }
@@ -2277,30 +2290,34 @@ IntLixGuestAllocateHook(
         goto _exit;
     }
 
-    status = IntHookObjectHookRegion(gLixGuest->MmAlloc.Detour.Data.HookObject,
-                                     gGuest.Mm.SystemCr3,
-                                     gLixGuest->MmAlloc.Detour.Data.Address,
-                                     gLixGuest->MmAlloc.Detour.Data.Length,
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixGuestDetourDataHandler,
-                                     NULL,
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(gLixGuest->MmAlloc.Detour.Data.HookObject,
+                                           gGuest.Mm.SystemCr3,
+                                           gLixGuest->MmAlloc.Detour.Data.Address,
+                                           gLixGuest->MmAlloc.Detour.Data.Length,
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixGuestDetourDataHandler,
+                                           NULL,
+                                           0,
+                                           LIX_GUEST_EPT_OPT_FAMILY_INTERNAL_GUARD,
+                                           LIX_GUEST_EPT_OPT_MODE_STRICT,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectHookRegion failed with status: 0x%x", status);
         goto _exit;
     }
 
-    status = IntHookObjectHookRegion(gLixGuest->MmAlloc.Detour.Data.HookObject,
-                                     gGuest.Mm.SystemCr3,
-                                     gLixGuest->MmAlloc.Detour.Data.Address,
-                                     gLixGuest->MmAlloc.Detour.Data.Length,
-                                     IG_EPT_HOOK_EXECUTE,
-                                     IntLixGuestDetourDataHandler,
-                                     NULL,
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(gLixGuest->MmAlloc.Detour.Data.HookObject,
+                                           gGuest.Mm.SystemCr3,
+                                           gLixGuest->MmAlloc.Detour.Data.Address,
+                                           gLixGuest->MmAlloc.Detour.Data.Length,
+                                           IG_EPT_HOOK_EXECUTE,
+                                           IntLixGuestDetourDataHandler,
+                                           NULL,
+                                           0,
+                                           LIX_GUEST_EPT_OPT_FAMILY_INTERNAL_GUARD,
+                                           LIX_GUEST_EPT_OPT_MODE_STRICT,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectHookRegion failed with status: 0x%x", status);
@@ -2314,15 +2331,17 @@ IntLixGuestAllocateHook(
         goto _exit;
     }
 
-    status = IntHookObjectHookRegion(gLixGuest->MmAlloc.Agent.HookObject,
-                                     gGuest.Mm.SystemCr3,
-                                     gLixGuest->MmAlloc.Agent.Address,
-                                     gLixGuest->MmAlloc.Agent.Length,
-                                     IG_EPT_HOOK_WRITE,
-                                     IntLixGuestAgentContentHandler,
-                                     NULL,
-                                     0,
-                                     NULL);
+    status = IntHookObjectHookRegionEptOpt(gLixGuest->MmAlloc.Agent.HookObject,
+                                           gGuest.Mm.SystemCr3,
+                                           gLixGuest->MmAlloc.Agent.Address,
+                                           gLixGuest->MmAlloc.Agent.Length,
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixGuestAgentContentHandler,
+                                           NULL,
+                                           0,
+                                           LIX_GUEST_EPT_OPT_FAMILY_INTERNAL_GUARD,
+                                           LIX_GUEST_EPT_OPT_MODE_STRICT,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectHookRegion failed with status: 0x%x", status);

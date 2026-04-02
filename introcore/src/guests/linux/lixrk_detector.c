@@ -21,6 +21,7 @@
 #include "lixksym.h"
 #include "lixrootkit.h"
 #include "lixrk_baseline.h"
+#include "lixrk_evidence.h"
 #include "intronet.h"
 #include "pgtable.h"
 #include "drivers.h"
@@ -38,6 +39,267 @@
 #define LIX_RK_HIDDEN_MOD_THROTTLE_SEC       0u   // 暂停节流，便于测试隐藏模块告警
 
 #define LIX_RK_CAMI_MISSING_DWORD            0xFFFFFFFFu
+
+//
+// P0-1/P0-2: per-CV run context used to fill unified evidence fields.
+// The scheduler (lixrootkit.c) sets TriggerFlags/CorrelationId for each CV run,
+// while detectors populate counts/diffs/degrade reasons in Summary.
+//
+#define LIX_RK_MAX_CV_ID  32u
+
+typedef struct _LIX_RK_CV_CONTEXT
+{
+    DWORD                      TriggerFlags;
+    QWORD                      CorrelationId;
+    ROOTKIT_CROSSVIEW_EVIDENCE  Summary;
+    BOOLEAN                    SummaryValid;
+} LIX_RK_CV_CONTEXT;
+
+static LIX_RK_CV_CONTEXT gLixRkCvCtx[LIX_RK_MAX_CV_ID];
+
+void
+IntLixRkCvSetCurrentRunContext(
+    _In_ DWORD CvId,
+    _In_ DWORD TriggerFlags,
+    _In_ QWORD CorrelationId
+    )
+{
+    if (CvId >= LIX_RK_MAX_CV_ID)
+    {
+        return;
+    }
+
+    LIX_RK_CV_CONTEXT *ctx = &gLixRkCvCtx[CvId];
+    ctx->TriggerFlags  = TriggerFlags;
+    ctx->CorrelationId = CorrelationId;
+    memzero(&ctx->Summary, sizeof(ctx->Summary));
+    ctx->Summary.CvId = CvId;
+    ctx->SummaryValid = FALSE;
+}
+
+static __inline const LIX_RK_CV_CONTEXT *
+IntLixRkCvGetCtx(
+    _In_ DWORD CvId
+    )
+{
+    if (CvId >= LIX_RK_MAX_CV_ID)
+    {
+        return NULL;
+    }
+
+    return &gLixRkCvCtx[CvId];
+}
+
+static __inline LIX_RK_CV_CONTEXT *
+IntLixRkCvGetCtxMutable(
+    _In_ DWORD CvId
+    )
+{
+    if (CvId >= LIX_RK_MAX_CV_ID)
+    {
+        return NULL;
+    }
+
+    return &gLixRkCvCtx[CvId];
+}
+
+static void
+IntLixRkEvidenceInitCrossViewFromCtx(
+    _Inout_ EVENT_ROOTKIT_VIOLATION *Event,
+    _In_ DWORD CvId,
+    _In_ DWORD ViewMask,
+    _In_ QWORD ScopeObject
+    )
+{
+    const LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtx(CvId);
+
+    DWORD triggerFlags = rkTriggerPeriodic;
+    QWORD corrId = gGuest.TimerCalls;
+
+    ROOTKIT_CROSSVIEW_EVIDENCE evidence;
+    memzero(&evidence, sizeof(evidence));
+    evidence.CvId = CvId;
+    evidence.ViewMask = ViewMask;
+
+    if (NULL != ctx)
+    {
+        triggerFlags = ctx->TriggerFlags;
+        if (0 != ctx->CorrelationId)
+        {
+            corrId = ctx->CorrelationId;
+        }
+
+        evidence = ctx->Summary;
+        evidence.CvId = CvId;
+        evidence.ViewMask = ViewMask;
+    }
+
+    IntLixRkEvidenceInit(Event,
+                         rkEvidenceClassCrossView,
+                         rkEvidenceValidCrossView,
+                         triggerFlags);
+
+    // Keep GuestTick as the timestamp, but allow grouping across multiple events.
+    Event->Evidence.CorrelationId = corrId;
+
+    Event->Evidence.CrossView = evidence;
+    Event->Evidence.CrossView.ScopeObject = ScopeObject;
+}
+
+static void
+IntLixRkCvSummarySet(
+    _In_ DWORD CvId,
+    _In_ DWORD ViewMask,
+    _In_ DWORD ViewCountA,
+    _In_ DWORD ViewCountB,
+    _In_ DWORD ViewCountC,
+    _In_ DWORD DiffCountBA,
+    _In_ DWORD DiffCountAB,
+    _In_ DWORD SuppressedCount,
+    _In_ DWORD DegradeReason
+    )
+{
+    LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(CvId);
+    if (NULL == ctx)
+    {
+        return;
+    }
+
+    ctx->Summary.CvId            = CvId;
+    ctx->Summary.ViewMask        = ViewMask;
+    ctx->Summary.ViewCountA      = ViewCountA;
+    ctx->Summary.ViewCountB      = ViewCountB;
+    ctx->Summary.ViewCountC      = ViewCountC;
+    ctx->Summary.DiffCountBA     = DiffCountBA;
+    ctx->Summary.DiffCountAB     = DiffCountAB;
+    ctx->Summary.SuppressedCount = SuppressedCount;
+    ctx->Summary.DegradeReason   = DegradeReason;
+
+    ctx->SummaryValid = TRUE;
+}
+
+static void
+IntLixRkCvSummaryAddSuppressed(
+    _In_ DWORD CvId,
+    _In_ DWORD Count
+    )
+{
+    LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(CvId);
+    if (NULL == ctx || 0 == Count)
+    {
+        return;
+    }
+
+    ctx->Summary.SuppressedCount += Count;
+    ctx->SummaryValid = TRUE;
+}
+
+static void
+IntLixRkCvSummaryOrDegrade(
+    _In_ DWORD CvId,
+    _In_ DWORD DegradeMask
+    )
+{
+    LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(CvId);
+    if (NULL == ctx || 0 == DegradeMask)
+    {
+        return;
+    }
+
+    ctx->Summary.DegradeReason |= DegradeMask;
+    ctx->SummaryValid = TRUE;
+}
+
+static void
+IntLixRkReportCvSummaryEvent(
+    _In_ DWORD CvId,
+    _In_opt_z_ const CHAR *CvName
+    )
+{
+    const LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtx(CvId);
+    if (NULL == ctx)
+    {
+        return;
+    }
+
+    EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
+    memzero(pEvent, sizeof(*pEvent));
+
+    IntAlertFillVersionInfo(&pEvent->Header);
+
+    pEvent->Header.Flags = ALERT_FLAG_LINUX | ALERT_FLAG_ASYNC;
+    if (gGuest.KernelBetaDetections)
+    {
+        pEvent->Header.Flags |= ALERT_FLAG_BETA;
+    }
+
+    pEvent->Header.Action  = introGuestAllowed;
+    pEvent->Header.Reason  = introReasonNoException;
+    pEvent->Header.MitreID = idRootkit;
+
+    pEvent->EventType = rkEventOther;
+    pEvent->Severity  = 10;
+
+    memzero(pEvent->RuleId, sizeof(pEvent->RuleId));
+    memzero(pEvent->RuleName, sizeof(pEvent->RuleName));
+
+    strncpy(pEvent->RuleId, "RK-CV-SUMMARY", sizeof(pEvent->RuleId) - 1);
+    if (NULL != CvName && '\0' != CvName[0])
+    {
+        snprintf(pEvent->RuleName, sizeof(pEvent->RuleName), "cv%u_%s_summary", CvId, CvName);
+    }
+    else
+    {
+        snprintf(pEvent->RuleName, sizeof(pEvent->RuleName), "cv%u_summary", CvId);
+    }
+
+    pEvent->Victim.Type = introObjectTypeInternal;
+    pEvent->Originator.Type = introObjectTypeInternal;
+
+    pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassCrossView,
+                         rkEvidenceValidCrossView,
+                         ctx->TriggerFlags);
+    if (0 != ctx->CorrelationId)
+    {
+        pEvent->Evidence.CorrelationId = ctx->CorrelationId;
+    }
+
+    pEvent->Evidence.CrossView = ctx->Summary;
+
+    snprintf(pEvent->Description, sizeof(pEvent->Description),
+             "CV-%u summary: views(mask=0x%x) A=%u B=%u C=%u diffBA=%u diffAB=%u suppressed=%u degrade=0x%08x trigger=0x%08x",
+             CvId,
+             ctx->Summary.ViewMask,
+             ctx->Summary.ViewCountA,
+             ctx->Summary.ViewCountB,
+             ctx->Summary.ViewCountC,
+             ctx->Summary.DiffCountBA,
+             ctx->Summary.DiffCountAB,
+             ctx->Summary.SuppressedCount,
+             ctx->Summary.DegradeReason,
+             ctx->TriggerFlags);
+
+    INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
+                                           pEvent,
+                                           sizeof(*pEvent));
+    if (!INT_SUCCESS(status))
+    {
+        WARNING("[WARNING] IntNotifyIntroEvent(introEventRootkitViolation/cv_summary) failed: 0x%08x\n",
+                status);
+    }
+}
+
+void
+IntLixRkCvReportSummary(
+    _In_ DWORD CvId,
+    _In_opt_z_ const CHAR *CvName
+    )
+{
+    IntLixRkReportCvSummaryEvent(CvId, CvName);
+}
 
 typedef struct _LIX_RK_SEEN_HIDDEN_PROC
 {
@@ -65,6 +327,7 @@ static LIX_RK_SEEN_HIDDEN_MOD  gLixRkSeenHiddenMods[LIX_RK_MAX_SEEN_HIDDEN_MODS]
 static void IntLixRkReportHiddenProcess(_In_ const LIX_RK_PROCESS_ENTRY *Entry);
 static void IntLixRkReportHiddenSocket(_In_ const LIX_RK_SOCKET_ENTRY *Entry);
 static void IntLixRkReportHiddenModule(_In_ const LIX_RK_MODULE_ENTRY *Entry);
+static void IntLixRkReportModuleLogicalOnly(_In_ const LIX_RK_MODULE_ENTRY *Entry);
 static void IntLixRkReportCredShare(_In_ const LIX_RK_CRED_PENDING_PAYLOAD *Payload);
 static void IntLixRkReportProcessLogicalOnly(_In_ const LIX_RK_PROCESS_ENTRY *Entry);
 static BOOLEAN IntLixRkShouldReportHiddenProcessThrottled(_In_ const LIX_RK_PROCESS_ENTRY *Entry);
@@ -153,8 +416,39 @@ typedef struct _LIX_RK_EXEC_REGION
 static LIX_RK_EXEC_REGION gLixRkExecRegions[LIX_RK_MAX_EXEC_REGIONS];
 static DWORD              gLixRkExecRegionCount;
 static DWORD              gLixRkGhostKernelAlertsThisRound;
+static DWORD              gLixRkGhostKernelSuppressedThisRound;
 static QWORD              gLixRkGhostKernelReportedBuckets[LIX_RK_GHOST_MAX_KERNEL_ALERTS_PER_ROUND];
+static QWORD              gLixRkGhostScopedModifierId;
 
+typedef struct _LIX_RK_MOD_LOOKUP_CTX
+{
+    QWORD                       Id;
+    LIX_RK_MODIFIER_TRUST_STATE Trust;
+    CHAR                        Name[32];
+    BOOLEAN                     Found;
+} LIX_RK_MOD_LOOKUP_CTX;
+
+static INTSTATUS
+IntLixRkEnumModifierLookupCb(
+    _In_ const LIX_RK_MODIFIER *Modifier,
+    _In_opt_ void *Context
+    )
+{
+    if (NULL == Modifier || NULL == Context)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    LIX_RK_MOD_LOOKUP_CTX *ctx = (LIX_RK_MOD_LOOKUP_CTX *)Context;
+    if (Modifier->Id == ctx->Id)
+    {
+        ctx->Found = TRUE;
+        ctx->Trust = Modifier->TrustState;
+        strlcpy(ctx->Name, Modifier->Name, sizeof(ctx->Name));
+    }
+
+    return INT_STATUS_SUCCESS;
+}
 //
 // CV‑3: 针对凭据/安全上下文的 cross‑view 事件, 为避免对同一 credGva 反复上报,
 //       使用一个简单的节流缓存 (按 cred GVA 维度)。
@@ -208,6 +502,7 @@ static LIX_RK_SEEN_CRED_SHARE gLixRkSeenCredShares[LIX_RK_MAX_SEEN_CRED_SHARES];
 typedef struct _LIX_RK_SEEN_HIDDEN_SOCK
 {
     QWORD   SockGva;
+    QWORD   KeyB;
     QWORD   LastReportTick;   // gGuest.TimerCalls
     BOOLEAN Valid;
 } LIX_RK_SEEN_HIDDEN_SOCK;
@@ -216,6 +511,29 @@ typedef struct _LIX_RK_SEEN_HIDDEN_SOCK
 #define LIX_RK_HIDDEN_SOCK_THROTTLE_SEC    0u   // 关闭节流，批次完成即报
 
 static LIX_RK_SEEN_HIDDEN_SOCK gLixRkSeenHiddenSocks[LIX_RK_MAX_SEEN_HIDDEN_SOCKS];
+
+static __inline QWORD
+IntLixRkSocketMakeStableKeyB(
+    _In_ const LIX_RK_SOCKET_ENTRY *Entry
+    )
+{
+    if (NULL == Entry)
+    {
+        return 0;
+    }
+
+    // Best-effort 5-tuple fingerprint (IPv4-only in the current view struct).
+    if (0 != Entry->LocalIp4 || 0 != Entry->RemoteIp4 || 0 != Entry->LocalPort || 0 != Entry->RemotePort)
+    {
+        const QWORD ips = ((QWORD)Entry->LocalIp4 << 32) | (QWORD)Entry->RemoteIp4;
+        const QWORD ports = ((QWORD)Entry->LocalPort << 48) | ((QWORD)Entry->RemotePort << 32);
+        const QWORD meta = ((QWORD)Entry->AddressFamily << 24) | ((QWORD)Entry->State << 16);
+
+        return ips ^ ports ^ meta;
+    }
+
+    return 0;
+}
 
 #define LIX_RK_MAX_PENDING_HIDDEN_SOCKS    512u
 #define LIX_RK_HIDDEN_SOCK_CONFIRM_MISSES  2u
@@ -463,10 +781,13 @@ IntLixRkPendingReportHiddenProcessCb(
     const LIX_RK_PROC_PENDING_PAYLOAD *p = (const LIX_RK_PROC_PENDING_PAYLOAD *)Payload;
     const LIX_RK_PROCESS_ENTRY *e = &p->Entry;
 
-    if (IntLixRkShouldReportHiddenProcessThrottled(e))
+    if (!IntLixRkShouldReportHiddenProcessThrottled(e))
     {
-        IntLixRkReportHiddenProcess(e);
+        IntLixRkCvSummaryAddSuppressed(1, 1);
+        return;
     }
+
+    IntLixRkReportHiddenProcess(e);
 }
 
 static void
@@ -500,12 +821,15 @@ IntLixRkPendingReportHiddenModuleCb(
     const LIX_RK_MOD_PENDING_PAYLOAD *p = (const LIX_RK_MOD_PENDING_PAYLOAD *)Payload;
     const LIX_RK_MODULE_ENTRY *e = &p->Entry;
 
-    if (IntLixRkShouldReportHiddenModuleThrottled(e))
+    if (!IntLixRkShouldReportHiddenModuleThrottled(e))
     {
-        LOG("[LIX-RK][CV4] report hidden module: core=0x%016llx gva=0x%016llx name='%.32s'\n",
-            e->CoreBase, e->ModuleGva, e->Name);
-        IntLixRkReportHiddenModule(e);
+        IntLixRkCvSummaryAddSuppressed(4, 1);
+        return;
     }
+
+    LOG("[LIX-RK][CV4] report hidden module: core=0x%016llx gva=0x%016llx name='%.32s'\n",
+        e->CoreBase, e->ModuleGva, e->Name);
+    IntLixRkReportHiddenModule(e);
 }
 
 static void
@@ -520,12 +844,6 @@ IntLixRkPendingReportCredShareCb(
     }
 
     const LIX_RK_CRED_PENDING_PAYLOAD *p = (const LIX_RK_CRED_PENDING_PAYLOAD *)Payload;
-
-    // 仍然做一层节流，避免同一 cred 过于频繁。
-    if (!IntLixRkShouldReportCredShareThrottled(p->CredGva))
-    {
-        return;
-    }
 
     IntLixRkReportCredShare(p);
 }
@@ -816,8 +1134,6 @@ IntLixRkReportHiddenProcess(
     _In_ const LIX_RK_PROCESS_ENTRY *Entry
     )
 {
-    IntLixRkTrustUpdate(0, lixRkTrustEventHiddenObject);
-
     LIX_TASK_OBJECT *task;
     const char *procName = NULL;
 
@@ -904,6 +1220,19 @@ IntLixRkReportHiddenProcess(
         }
 
         // 若 TaskGva 与 init_task 不一致, 则认为是可疑伪装, 继续按隐藏进程处理。
+    }
+
+    //
+    // Best-effort attribution: treat the hidden task as the suspicious subject (process-driven modifier).
+    //
+    QWORD modId = 0;
+    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+    if (NULL != task)
+    {
+        (void)IntLixRkBaselineGetModifierInfoForTask(task, &modId, &trust, NULL);
+        IntLixRkTrustUpdate(modId, lixRkTrustEventHiddenObject);
+        // Refresh trust after the update so the emitted event reflects the current state.
+        (void)IntLixRkBaselineGetModifierInfoForTask(task, &modId, &trust, NULL);
     }
 
     //
@@ -1024,6 +1353,39 @@ IntLixRkReportHiddenProcess(
 
     // 基线版本(若可用)。
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    pEvent->ModifierId      = modId;
+    pEvent->ModifierTrust   = (DWORD)trust;
+    if (NULL != task)
+    {
+        const char *srcName = NULL;
+        SIZE_T srcLen = 0;
+
+        if (NULL != task->ProcName && 0 != task->ProcNameLength)
+        {
+            srcName = task->ProcName;
+            srcLen = task->ProcNameLength;
+        }
+        else
+        {
+            srcName = task->Comm;
+            srcLen = strnlen(task->Comm, LIX_COMM_SIZE);
+        }
+
+        if (srcLen > 50)
+        {
+            srcLen = 50;
+        }
+
+        char modName[64];
+        snprintf(modName, sizeof(modName), "proc:%.*s", (int)srcLen, (NULL != srcName) ? srcName : "");
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+    else
+    {
+        strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 1, 0x7, Entry->TaskGva);
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -1073,7 +1435,6 @@ IntLixRkProcessPendingAgeout(
                                 IntLixRkPendingReportCv1DesyncCb);
     return INT_STATUS_SUCCESS;
 }
-
 void
 IntLixRkPendingHiddenProcessFlush(
     void
@@ -1124,10 +1485,12 @@ IntLixRkHiddenSocketPendingUpdate(
     memzero(&payload, sizeof(payload));
     payload.Entry = *Entry;
 
+    const QWORD keyB = IntLixRkSocketMakeStableKeyB(Entry);
+
     IntLixRkPendingUpdateGeneric(gLixRkPendingHiddenSocks,
                                  LIX_RK_MAX_PENDING_HIDDEN_SOCKS,
                                  Entry->SockGva,
-                                 0,
+                                 keyB,
                                  &payload,
                                  (DWORD)sizeof(payload),
                                  LIX_RK_HIDDEN_SOCK_CONFIRM_MISSES,
@@ -1161,6 +1524,8 @@ IntLixRkReportHiddenModule(
     (void)IntLixRkBaselineGetModifierInfoForDriver(drv, &modId, &trust, NULL);
 
     IntLixRkTrustUpdate(modId, lixRkTrustEventHiddenObject);
+    // Refresh trust after the update so the emitted event reflects the current state.
+    (void)IntLixRkBaselineGetModifierInfoForDriver(drv, &modId, &trust, NULL);
 
     //
     // 节流: 对同一个 hidden module (按 CoreBase+Name) 最多每
@@ -1168,6 +1533,7 @@ IntLixRkReportHiddenModule(
     //
     if (!IntLixRkShouldReportHiddenModuleThrottled(Entry))
     {
+        IntLixRkCvSummaryAddSuppressed(4, 1);
         return;
     }
 
@@ -1217,11 +1583,22 @@ IntLixRkReportHiddenModule(
     // NOTE: 使用相对较小的名称截断长度, 保证在启用 _FORTIFY_SOURCE 时 snprintf
     // 在最坏情况下也不会接近 256 字节上限, 以消除编译器的 format-truncation 告警。
     //
-    snprintf(pEvent->Description, sizeof(pEvent->Description),
-             "CV-4 module cross-view: hidden module candidate present in KERNEL_DRIVER/"
-             "module_core view (CV-4 view C), but missing from guest 'modules' list "
-             "(CV-4 view A): core_base=0x%016llx core_size=0x%x name='%.32s'",
-             Entry->CoreBase, Entry->CoreSize, Entry->Name);
+    if (Entry->KobjName[0] != '\0')
+    {
+        snprintf(pEvent->Description, sizeof(pEvent->Description),
+                 "CV-4 module cross-view: hidden module candidate present in physical/sysfs view (CV-4 views B/C), "
+                 "but missing from guest 'modules' list (CV-4 view A): core_base=0x%016llx core_size=0x%x "
+                 "name='%.32s' kobj='%.32s' parent='%.32s'",
+                 Entry->CoreBase, Entry->CoreSize, Entry->Name,
+                 Entry->KobjName, Entry->KobjParent);
+    }
+    else
+    {
+        snprintf(pEvent->Description, sizeof(pEvent->Description),
+                 "CV-4 module cross-view: hidden module candidate present in physical/sysfs view (CV-4 views B/C), "
+                 "but missing from guest 'modules' list (CV-4 view A): core_base=0x%016llx core_size=0x%x name='%.32s'",
+                 Entry->CoreBase, Entry->CoreSize, Entry->Name);
+    }
 
     // 结构化补充: core_base/module_gva 作为聚合 key 的候选字段。
     pEvent->ChangeSummary.OldValue = Entry->ModuleGva;
@@ -1234,6 +1611,12 @@ IntLixRkReportHiddenModule(
     {
         strlcpy(pEvent->ModifierName, (const char *)drv->Name, sizeof(pEvent->ModifierName));
     }
+    else
+    {
+        strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 4, 0x7, Entry->CoreBase);
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -1243,6 +1626,153 @@ IntLixRkReportHiddenModule(
         WARNING("[WARNING] IntNotifyIntroEvent(introEventRootkitViolation/hidden_module) failed: 0x%08x\n",
                 status);
     }
+}
+
+static void
+IntLixRkReportModuleLogicalOnly(
+    _In_ const LIX_RK_MODULE_ENTRY *Entry
+    )
+{
+    if (NULL == Entry)
+    {
+        return;
+    }
+
+    //
+    // Re-use the hidden-module throttle key (core base + name) to avoid spamming.
+    //
+    if (!IntLixRkShouldReportHiddenModuleThrottled(Entry))
+    {
+        IntLixRkCvSummaryAddSuppressed(4, 1);
+        return;
+    }
+
+    EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
+
+    memzero(pEvent, sizeof(*pEvent));
+
+    IntAlertFillVersionInfo(&pEvent->Header);
+
+    pEvent->Header.Flags  = ALERT_FLAG_LINUX | ALERT_FLAG_ASYNC;
+    if (gGuest.KernelBetaDetections)
+    {
+        pEvent->Header.Flags |= ALERT_FLAG_BETA;
+    }
+
+    pEvent->Header.Action  = introGuestNotAllowed;
+    pEvent->Header.Reason  = introReasonNoException;
+    pEvent->Header.MitreID = idRootkit;
+
+    // Module CV desync is weaker than an explicit hidden-module diff.
+    pEvent->EventType = rkEventOther;
+    pEvent->Severity  = 60;
+
+    memzero(pEvent->RuleId, sizeof(pEvent->RuleId));
+    memzero(pEvent->RuleName, sizeof(pEvent->RuleName));
+
+    strncpy(pEvent->RuleId,   "RK-MOD-CV4-DESYNC",       sizeof(pEvent->RuleId)   - 1);
+    strncpy(pEvent->RuleName, "module_crossview_desync", sizeof(pEvent->RuleName) - 1);
+
+    pEvent->Victim.Type     = introObjectTypeKmModule;
+    pEvent->Originator.Type = introObjectTypeInternal;
+
+    KERNEL_DRIVER *drv = IntDriverFindByAddress(Entry->CoreBase);
+    if (NULL != drv)
+    {
+        IntAlertFillLixKmModule(drv, &pEvent->Victim.Module);
+    }
+
+    snprintf(pEvent->Description, sizeof(pEvent->Description),
+             "module present in guest 'modules' list (CV-4 view A), but missing from physical/sysfs views "
+             "(CV-4 views B/C): core_base=0x%016llx core_size=0x%x name='%.32s'",
+             Entry->CoreBase, Entry->CoreSize, Entry->Name);
+
+    pEvent->ChangeSummary.OldValue = Entry->ModuleGva;
+    pEvent->ChangeSummary.NewValue = Entry->CoreBase;
+
+    pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 4, 0x7, Entry->CoreBase);
+
+    INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
+                                           pEvent,
+                                           sizeof(*pEvent));
+    if (!INT_SUCCESS(status))
+    {
+        WARNING("[WARNING] IntNotifyIntroEvent(introEventRootkitViolation/mod_cv4_desync) failed: 0x%08x\n",
+                status);
+    }
+}
+
+static __inline BOOLEAN
+IntLixRkModuleEntryMatch(
+    _In_ const LIX_RK_MODULE_ENTRY *A,
+    _In_ const LIX_RK_MODULE_ENTRY *B
+    )
+{
+    if (NULL == A || NULL == B)
+    {
+        return FALSE;
+    }
+
+    if (0 != A->ModuleGva && 0 != B->ModuleGva && A->ModuleGva == B->ModuleGva)
+    {
+        return TRUE;
+    }
+
+    if (0 != A->CoreBase && 0 != B->CoreBase && A->CoreBase == B->CoreBase)
+    {
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static __inline BOOLEAN
+IntLixRkModuleEntryInArray(
+    _In_reads_(Count) const LIX_RK_MODULE_ENTRY *Array,
+    _In_ DWORD Count,
+    _In_ const LIX_RK_MODULE_ENTRY *Entry
+    )
+{
+    if (NULL == Array || 0 == Count || NULL == Entry)
+    {
+        return FALSE;
+    }
+
+    for (DWORD i = 0; i < Count; i++)
+    {
+        if (IntLixRkModuleEntryMatch(&Array[i], Entry))
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+static __inline BOOLEAN
+IntLixRkModuleGvaInReportedList(
+    _In_reads_(Count) const QWORD *List,
+    _In_ DWORD Count,
+    _In_ QWORD ModuleGva
+    )
+{
+    if (0 == ModuleGva)
+    {
+        return FALSE;
+    }
+
+    for (DWORD i = 0; i < Count; i++)
+    {
+        if (List[i] == ModuleGva)
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
 }
 
 
@@ -1261,7 +1791,31 @@ IntLixRkReportGhostCode(
         return;
     }
 
-    IntLixRkTrustUpdate(0, lixRkTrustEventGhostCode);
+    const QWORD modId = gLixRkGhostScopedModifierId;
+    if (0 != modId)
+    {
+        IntLixRkTrustUpdate(modId, lixRkTrustEventGhostCode);
+    }
+
+    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+    CHAR modName[32] = {0};
+
+    if (0 != modId)
+    {
+        LIX_RK_MOD_LOOKUP_CTX ctx;
+        memzero(&ctx, sizeof(ctx));
+        ctx.Id = modId;
+        ctx.Trust = lixRkModifierTrustUnknown;
+        ctx.Found = FALSE;
+
+        (void)IntLixRkBaselineEnumModifiers(IntLixRkEnumModifierLookupCb, &ctx);
+
+        if (ctx.Found)
+        {
+            trust = ctx.Trust;
+            strlcpy(modName, ctx.Name, sizeof(modName));
+        }
+    }
 
     EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
 
@@ -1331,6 +1885,18 @@ IntLixRkReportGhostCode(
     pEvent->ChangeSummary.NewValue = RangeEnd;
 
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    pEvent->ModifierId      = modId;
+    pEvent->ModifierTrust   = (DWORD)trust;
+    if ('\0' != modName[0])
+    {
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+    else
+    {
+        strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 2, 0x3, Va);
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -1359,6 +1925,7 @@ IntLixRkReportProcessLogicalOnly(
     //
     if (!IntLixRkShouldReportHiddenProcessThrottled(Entry))
     {
+        IntLixRkCvSummaryAddSuppressed(1, 1);
         return;
     }
 
@@ -1417,6 +1984,28 @@ IntLixRkReportProcessLogicalOnly(
     pEvent->ChangeSummary.NewValue = Entry->Cr3;
 
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    {
+        // Best-effort attribution: treat the affected process as the subject (proc:<name> modifier).
+        QWORD modId = 0;
+        LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+        (void)IntLixRkBaselineGetModifierInfoForTask(task, &modId, &trust, NULL);
+
+        pEvent->ModifierId    = modId;
+        pEvent->ModifierTrust = (DWORD)trust;
+
+        if (NULL != task)
+        {
+            char modName[64];
+            snprintf(modName, sizeof(modName), "proc:%s", task->Comm);
+            strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+        }
+        else
+        {
+            strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+        }
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 1, 0x7, Entry->TaskGva);
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -1581,12 +2170,29 @@ IntLixRkDetectProcessCrossView(
     const DWORD physicalCount = Views->PhysicalCount;
     DWORD hiddenAlertsThisRound = 0, desyncAlertsThisRound = 0;
 
+    DWORD viewCountB = 0;    // Source bit0
+    DWORD viewCountC = 0;    // Source bit1
+
+    DWORD hiddenCandidates = 0;
+    DWORD desyncCandidates = 0;
+    DWORD suppressedCount  = 0;
+    DWORD degradeReason    = 0;
+
     // 规则 1: (B ∪ C) \ A – candidate hidden process。
     // 为减少短生命周期任务/扫描竞态导致的误报, 这里也走 pending: 连续缺失多轮才上报。
-    for (DWORD i = 0; i < physicalCount && hiddenAlertsThisRound < LIX_RK_CV1_MAX_ALERTS_PER_ROUND; i++)
+    for (DWORD i = 0; i < physicalCount; i++)
     {
         const LIX_RK_PROCESS_ENTRY *pPhys = &Views->Physical[i];
         BOOLEAN found = FALSE;
+
+        if (0 != (pPhys->Source & 0x01))
+        {
+            viewCountB++;
+        }
+        if (0 != (pPhys->Source & 0x02))
+        {
+            viewCountC++;
+        }
 
         for (DWORD j = 0; j < logicalCount; j++)
         {
@@ -1599,10 +2205,19 @@ IntLixRkDetectProcessCrossView(
             }
         }
 
-        if (!found && hiddenAlertsThisRound < LIX_RK_CV1_MAX_ALERTS_PER_ROUND)
+        if (!found)
         {
-            IntLixRkHiddenProcessPendingUpdate(pPhys);
-            hiddenAlertsThisRound++;
+            hiddenCandidates++;
+
+            if (hiddenAlertsThisRound < LIX_RK_CV1_MAX_ALERTS_PER_ROUND)
+            {
+                IntLixRkHiddenProcessPendingUpdate(pPhys);
+                hiddenAlertsThisRound++;
+            }
+            else
+            {
+                suppressedCount++;
+            }
         }
     }
 
@@ -1657,11 +2272,23 @@ IntLixRkDetectProcessCrossView(
         //
         // 暂不触发 "CV‑1 视图不同步" 告警, 等待后续周期中 gLixTasks 视图进一步收敛。
         //
+        degradeReason |= rkCvDegradePartialPhysical;
+
+        IntLixRkCvSummarySet(1,
+                              0x7,
+                              logicalCount,
+                              viewCountB,
+                              viewCountC,
+                              hiddenCandidates,
+                              0,
+                              suppressedCount,
+                              degradeReason);
+
         return INT_STATUS_SUCCESS;
     }
 
     // 规则 2: Logical \ Physical – tasklist 中存在, 但在我们的 PID/调度视图中缺失 (加硬上限)。
-    for (DWORD j = 0; j < logicalCount && desyncAlertsThisRound < LIX_RK_CV1_MAX_ALERTS_PER_ROUND; j++)
+    for (DWORD j = 0; j < logicalCount; j++)
     {
         const LIX_RK_PROCESS_ENTRY *pLog = &Views->Logical[j];
 
@@ -1685,17 +2312,35 @@ IntLixRkDetectProcessCrossView(
             }
         }
 
-        if (!found && desyncAlertsThisRound < LIX_RK_CV1_MAX_ALERTS_PER_ROUND)
+        if (!found)
         {
-            // 连续缺失确认：先进入 pending，只有连续缺失多轮才上报。
-            IntLixRkCv1DesyncPendingUpdate(pLog);
-            desyncAlertsThisRound++;
+            desyncCandidates++;
+
+            if (desyncAlertsThisRound < LIX_RK_CV1_MAX_ALERTS_PER_ROUND)
+            {
+                // 连续缺失确认：先进入 pending，只有连续缺失多轮才上报。
+                IntLixRkCv1DesyncPendingUpdate(pLog);
+                desyncAlertsThisRound++;
+            }
+            else
+            {
+                suppressedCount++;
+            }
         }
     }
 
+    IntLixRkCvSummarySet(1,
+                          0x7,
+                          logicalCount,
+                          viewCountB,
+                          viewCountC,
+                          hiddenCandidates,
+                          desyncCandidates,
+                          suppressedCount,
+                          degradeReason);
+
     return INT_STATUS_SUCCESS;
 }
-
 
 //
 // CV‑1b: tasklist vs “理想 /proc 视图”。
@@ -1755,6 +2400,18 @@ IntLixRkDetectTasklistVsProcfsScoped(
         procfsView = procfsIdeal;
     }
 
+    DWORD viewCountA = 0;
+    DWORD viewCountB = (NULL != procfsView) ? procfsView->Count : 0;
+    DWORD diffCountAB = 0;
+    DWORD diffCountBA = 0;
+    DWORD degradeReason = 0;
+
+    if (!hasRealView)
+    {
+        // Without a “real /proc” snapshot, we can only provide a degraded best-effort view.
+        degradeReason |= rkCvDegradePartialPhysical;
+    }
+
     //
     // 为了降低 O(N^2) 查找开销, 如果后续视图规模增大可以改为排序+双指针或 hash。
     // 在当前 LIX_PROCESSES_MAX_COUNT 上限下, 简单双层循环足够。
@@ -1769,6 +2426,8 @@ IntLixRkDetectTasklistVsProcfsScoped(
             continue;
         }
 
+        viewCountA++;
+
         BOOLEAN found = FALSE;
         for (DWORD i = 0; i < procfsView->Count; i++)
         {
@@ -1781,10 +2440,49 @@ IntLixRkDetectTasklistVsProcfsScoped(
 
         if (!found)
         {
-            // 分批/多轮: 先进入 pending, 等全覆盖窗口完成或连续缺失多次再处理。
-            IntLixRkHiddenProcessPendingUpdate(pLog);
+            diffCountAB++;
         }
     }
+
+    // Also count B \ A: entries visible in /proc that don't map to a tasklist PID (best-effort).
+    if (NULL != procfsView && procfsView->Count != 0)
+    {
+        for (DWORD i = 0; i < procfsView->Count; i++)
+        {
+            const DWORD pid = procfsView->Pids[i];
+            BOOLEAN found = FALSE;
+
+            for (DWORD j = 0; j < procViews->LogicalCount; j++)
+            {
+                const LIX_RK_PROCESS_ENTRY *pLog = &procViews->Logical[j];
+                if (pLog->KernelMode || 0 == pLog->Pid)
+                {
+                    continue;
+                }
+
+                if (pLog->Pid == pid)
+                {
+                    found = TRUE;
+                    break;
+                }
+            }
+
+            if (!found)
+            {
+                diffCountBA++;
+            }
+        }
+    }
+
+    IntLixRkCvSummarySet(5,
+                          0x3,
+                          viewCountA,
+                          viewCountB,
+                          0,
+                          diffCountBA,
+                          diffCountAB,
+                          0,
+                          degradeReason);
 
     IntLixRkFreeProcfsView(&procfsIdeal);
     IntLixRkFreeProcessViews(&procViews);
@@ -1816,6 +2514,7 @@ IntLixRkReportLsmHook(
 
     if (!IntLixRkShouldReportLsmHookThrottled(HookFn, HeadIndex))
     {
+        IntLixRkCvSummaryAddSuppressed(10, 1);
         return;
     }
 
@@ -1879,6 +2578,12 @@ IntLixRkReportLsmHook(
     {
         strlcpy(pEvent->ModifierName, (const char *)Drv->Name, sizeof(pEvent->ModifierName));
     }
+    else
+    {
+        strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 10, 0x3, HookFn);
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -1899,8 +2604,14 @@ IntLixRkDetectLsmHooks(
     //
     // 仅在 Linux x64 guest 且 CAMI 提供所需偏移时启用 CV‑10。
     //
+    DWORD totalHooks = 0;
+    DWORD suspiciousHooks = 0;
+    DWORD degradeReason = 0;
+
     if (!gGuest.GuestInitialized || gGuest.OSType != introGuestLinux || !gGuest.Guest64)
     {
+        degradeReason |= rkCvDegradeNotSupported;
+        IntLixRkCvSummarySet(10, 0x3, 0, 0, 0, 0, 0, 0, degradeReason);
         return INT_STATUS_SUCCESS;
     }
 
@@ -1916,12 +2627,16 @@ IntLixRkDetectLsmHooks(
         0 == offShListHook)
     {
         // CAMI 未导出必要元数据 – 降级为仅 hash 锚点。
+        degradeReason |= rkCvDegradeMissingOffsets;
+        IntLixRkCvSummarySet(10, 0x3, 0, 0, 0, 0, 0, 0, degradeReason);
         return INT_STATUS_SUCCESS;
     }
 
     QWORD headsGva = IntKsymFindByName("security_hook_heads", NULL);
     if (0 == headsGva || !IS_KERNEL_POINTER_LIX(headsGva))
     {
+        degradeReason |= rkCvDegradeMissingSymbols;
+        IntLixRkCvSummarySet(10, 0x3, 0, 0, 0, 0, 0, 0, degradeReason);
         return INT_STATUS_SUCCESS;
     }
 
@@ -1934,6 +2649,15 @@ IntLixRkDetectLsmHooks(
     }
 
     const DWORD maxNodesPerHead = 1024u;
+
+    // Initialize summary before emitting any per-hook events.
+    {
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(10);
+        const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+        const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
+
+        IntLixRkCvSummarySet(10, 0x3, 0, 0, 0, 0, 0, suppressed, priorDegrade | degradeReason);
+    }
 
     for (DWORD idxHead = 0; idxHead < headCount; idxHead++)
     {
@@ -1991,7 +2715,25 @@ IntLixRkDetectLsmHooks(
 
                 if (NULL != pDrv)
                 {
-                    IntLixRkReportLsmHook(pDrv, hookFn, idxHead, lsmName[0] ? lsmName : NULL);
+                    totalHooks++;
+
+                    if (pDrv != gGuest.KernelDriver)
+                    {
+                        suspiciousHooks++;
+
+                        // Update summary before reporting so the event carries meaningful counters.
+                        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(10);
+                        if (NULL != ctx)
+                        {
+                            ctx->Summary.ViewMask    = 0x3;
+                            ctx->Summary.ViewCountA  = totalHooks;
+                            ctx->Summary.ViewCountB  = suspiciousHooks;
+                            ctx->Summary.DiffCountBA = suspiciousHooks;
+                            ctx->SummaryValid = TRUE;
+                        }
+
+                        IntLixRkReportLsmHook(pDrv, hookFn, idxHead, lsmName[0] ? lsmName : NULL);
+                    }
                 }
             }
 
@@ -2005,6 +2747,22 @@ IntLixRkDetectLsmHooks(
             node = nextNode;
             visited++;
         }
+    }
+
+    {
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(10);
+        const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+        const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
+
+        IntLixRkCvSummarySet(10,
+                              0x3,
+                              totalHooks,
+                              suspiciousHooks,
+                              0,
+                              suspiciousHooks,
+                              0,
+                              suppressed,
+                              priorDegrade | degradeReason);
     }
 
     return INT_STATUS_SUCCESS;
@@ -2021,22 +2779,77 @@ IntLixRkDetectModuleCrossView(
         return INT_STATUS_INVALID_PARAMETER_1;
     }
 
-    // 启动/异常阶段如果任一视图为空，直接跳过本轮并清空 pending，避免“空视图”叠加误报。
-    if (0 == Views->LogicalCount || 0 == Views->PhysicalCount)
+    DWORD diffBA = 0;
+    DWORD diffAB = 0;
+    DWORD degradeReason = 0;
+
+    // NOTE: The sysfs module_kset (kobject list) view is currently disabled in this tree
+    // (see IntLixRkModuleSysfsPopulateView), since it needs extra CAMI offsets that are
+    // not plumbed yet. Keep CV-4 as a 2-view cross-check (logical vs physical).
+    const DWORD viewMask = 0x3;
+
+    // 启动/异常阶段如果关键视图为空，直接跳过本轮并清空 pending，避免“空视图”叠加误报。
+    if (0 == Views->LogicalCount || (0 == Views->PhysicalCount && 0 == Views->SysfsCount))
     {
-        LOG("[LIX-RK] CV-4 skipped (empty view): logical=%u physical=%u\n",
+        LOG("[LIX-RK] CV-4 skipped (empty view): logical=%u physical=%u sysfs=%u\n",
             Views->LogicalCount,
-            Views->PhysicalCount);
+            Views->PhysicalCount,
+            Views->SysfsCount);
 
         IntLixRkPendingResetGeneric(gLixRkPendingHiddenMods,
                                     LIX_RK_MAX_PENDING_HIDDEN_MODS);
+
+        if (0 == Views->LogicalCount)
+        {
+            degradeReason |= rkCvDegradePartialLogical;
+        }
+        if (0 == Views->PhysicalCount)
+        {
+            degradeReason |= rkCvDegradePartialPhysical;
+        }
+
+        IntLixRkCvSummarySet(4,
+                              viewMask,
+                              Views->LogicalCount,
+                              Views->PhysicalCount,
+                              Views->SysfsCount,
+                              0,
+                              0,
+                              0,
+                              degradeReason);
         return INT_STATUS_SUCCESS;
     }
 
     BOOLEAN scanInProgress = IntLixRkModuleExecScanInProgress();
 
-    // 差集 C\A: 物理视图有、逻辑视图缺失 -> 隐藏模块候选。
-    // 为便于当前实验阶段观察结果，这里临时改为“即时上报”，不再依赖多轮 pending 确认。
+    // Initialize summary before emitting any per-module events (so evidence has stable view counts).
+    {
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(4);
+        const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+        const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
+        DWORD initDegrade = priorDegrade | degradeReason;
+
+        if (scanInProgress)
+        {
+            initDegrade |= rkCvDegradePartialPhysical;
+        }
+
+        IntLixRkCvSummarySet(4,
+                              viewMask,
+                              Views->LogicalCount,
+                              Views->PhysicalCount,
+                              Views->SysfsCount,
+                              0,
+                              0,
+                              suppressed,
+                              initDegrade);
+    }
+
+    // 差集 (B|C)\A: 物理/sysfs 视图有、逻辑视图缺失 -> 隐藏模块候选。
+    // 使用 pending 机制做多轮确认，避免瞬时视图抖动造成误报。
+    QWORD reportedModuleGvas[1024] = { 0 };
+    DWORD reportedCount = 0;
+
     for (DWORD i = 0; i < Views->PhysicalCount; i++)
     {
         const LIX_RK_MODULE_ENTRY *pPhys = &Views->Physical[i];
@@ -2049,28 +2862,88 @@ IntLixRkDetectModuleCrossView(
             continue;
         }
 
-        for (DWORD j = 0; j < Views->LogicalCount; j++)
+        if (IntLixRkModuleGvaInReportedList(reportedModuleGvas, reportedCount, pPhys->ModuleGva))
         {
-            const LIX_RK_MODULE_ENTRY *pLog = &Views->Logical[j];
-
-            if (pLog->CoreBase == pPhys->CoreBase || pLog->ModuleGva == pPhys->ModuleGva)
-            {
-                found = TRUE;
-                break;
-            }
+            continue;
         }
+
+        found = IntLixRkModuleEntryInArray(Views->Logical, Views->LogicalCount, pPhys);
 
         if (!found)
         {
-            LOG("[LIX-RK][CV4] report hidden module (C\\A): core=0x%016llx gva=0x%016llx name='%.32s'\n",
+            if (reportedCount < ARRAYSIZE(reportedModuleGvas))
+            {
+                reportedModuleGvas[reportedCount++] = pPhys->ModuleGva;
+            }
+
+            diffBA++;
+            LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(4);
+            if (NULL != ctx)
+            {
+                ctx->Summary.DiffCountBA = diffBA;
+                ctx->SummaryValid = TRUE;
+            }
+            LOG("[LIX-RK][CV4] report hidden module (B|C)\\A: core=0x%016llx gva=0x%016llx name='%.32s'\n",
                 pPhys->CoreBase, pPhys->ModuleGva, pPhys->Name);
-            IntLixRkReportHiddenModule(pPhys);
+            IntLixRkHiddenModulePendingUpdate(pPhys);
         }
     }
 
-    // 差集 A\C: 逻辑视图有、物理视图缺失 -> 仅在扫描完成后再检查，避免未扫完导致误报。
+    // 补充 sysfs 第三视图: C\A。
+    for (DWORD i = 0; i < Views->SysfsCount; i++)
+    {
+        const LIX_RK_MODULE_ENTRY *pSys = &Views->Sysfs[i];
+        BOOLEAN found = FALSE;
+
+        if (0 == pSys->ModuleGva)
+        {
+            continue;
+        }
+
+        if (IntLixRkModuleGvaInReportedList(reportedModuleGvas, reportedCount, pSys->ModuleGva))
+        {
+            continue;
+        }
+
+        found = IntLixRkModuleEntryInArray(Views->Logical, Views->LogicalCount, pSys);
+
+        if (!found)
+        {
+            if (reportedCount < ARRAYSIZE(reportedModuleGvas))
+            {
+                reportedModuleGvas[reportedCount++] = pSys->ModuleGva;
+            }
+
+            diffBA++;
+            LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(4);
+            if (NULL != ctx)
+            {
+                ctx->Summary.DiffCountBA = diffBA;
+                ctx->SummaryValid = TRUE;
+            }
+            LOG("[LIX-RK][CV4] report hidden module (B|C)\\A: core=0x%016llx gva=0x%016llx name='%.32s' kobj='%.32s'\n",
+                pSys->CoreBase, pSys->ModuleGva, pSys->Name, pSys->KobjName);
+            IntLixRkHiddenModulePendingUpdate(pSys);
+        }
+    }
+
     if (scanInProgress)
     {
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(4);
+        const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+        const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
+
+        degradeReason |= rkCvDegradePartialPhysical;
+
+        IntLixRkCvSummarySet(4,
+                              viewMask,
+                              Views->LogicalCount,
+                              Views->PhysicalCount,
+                              Views->SysfsCount,
+                              diffBA,
+                              0,
+                              suppressed,
+                              priorDegrade | degradeReason);
         return INT_STATUS_SUCCESS;
     }
 
@@ -2092,8 +2965,45 @@ IntLixRkDetectModuleCrossView(
 
         if (!found)
         {
-            IntLixRkReportHiddenModule(pLog);
+            for (DWORD i = 0; i < Views->SysfsCount; i++)
+            {
+                const LIX_RK_MODULE_ENTRY *pSys = &Views->Sysfs[i];
+
+                if (pSys->CoreBase == pLog->CoreBase || pSys->ModuleGva == pLog->ModuleGva)
+                {
+                    found = TRUE;
+                    break;
+                }
+            }
         }
+
+        if (!found)
+        {
+            diffAB++;
+            LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(4);
+            if (NULL != ctx)
+            {
+                ctx->Summary.DiffCountAB = diffAB;
+                ctx->SummaryValid = TRUE;
+            }
+            IntLixRkReportModuleLogicalOnly(pLog);
+        }
+    }
+
+    {
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(4);
+        const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+        const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
+
+        IntLixRkCvSummarySet(4,
+                              viewMask,
+                              Views->LogicalCount,
+                              Views->PhysicalCount,
+                              Views->SysfsCount,
+                              diffBA,
+                              diffAB,
+                              suppressed,
+                              priorDegrade | degradeReason);
     }
 
     return INT_STATUS_SUCCESS;
@@ -2694,6 +3604,13 @@ IntLixRkKernelVaCallback(
 
     if (gLixRkGhostKernelAlertsThisRound >= LIX_RK_GHOST_MAX_KERNEL_ALERTS_PER_ROUND)
     {
+        gLixRkGhostKernelSuppressedThisRound++;
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(2);
+        if (NULL != ctx)
+        {
+            ctx->Summary.SuppressedCount = gLixRkGhostKernelSuppressedThisRound;
+            ctx->SummaryValid = TRUE;
+        }
         return INT_STATUS_SUCCESS;
     }
 
@@ -2703,6 +3620,13 @@ IntLixRkKernelVaCallback(
     {
         if (gLixRkGhostKernelReportedBuckets[i] == bucketBase)
         {
+            gLixRkGhostKernelSuppressedThisRound++;
+            LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(2);
+            if (NULL != ctx)
+            {
+                ctx->Summary.SuppressedCount = gLixRkGhostKernelSuppressedThisRound;
+                ctx->SummaryValid = TRUE;
+            }
             return INT_STATUS_SUCCESS;
         }
     }
@@ -2715,6 +3639,17 @@ IntLixRkKernelVaCallback(
     tr.PageSize        = PageSize;
     tr.IsExecutable    = TRUE;
     tr.IsUser          = FALSE;
+
+    // Keep the per-run summary up to date so the emitted ghost event carries useful counts.
+    LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(2);
+    if (NULL != ctx)
+    {
+        ctx->Summary.ViewMask        = 0x3;
+        ctx->Summary.ViewCountA      = gLixRkExecRegionCount;
+        ctx->Summary.DiffCountBA     = gLixRkGhostKernelAlertsThisRound + 1;
+        ctx->Summary.SuppressedCount = gLixRkGhostKernelSuppressedThisRound;
+        ctx->SummaryValid = TRUE;
+    }
 
     IntLixRkReportGhostCode(NULL, pageStart, &tr, pageStart, pageEnd, 0);
 
@@ -2806,12 +3741,30 @@ IntLixRkDetectVmaPtCrossViewScoped(
     //
     if (!gGuest.GuestInitialized)
     {
+        IntLixRkCvSummarySet(2, 0x3, 0, 0, 0, 0, 0, 0, rkCvDegradeWarmup);
         return INT_STATUS_SUCCESS;
     }
 
+    INTSTATUS st = INT_STATUS_SUCCESS;
+
+    const QWORD prevScopedModifierId = gLixRkGhostScopedModifierId;
+    gLixRkGhostScopedModifierId = (!IntLixRkScopeIsEmpty(Scope) ? Scope->ModifierId : 0);
+
     IntLixRkBuildKernelExecRegions();
     gLixRkGhostKernelAlertsThisRound = 0;
+    gLixRkGhostKernelSuppressedThisRound = 0;
     memzero(gLixRkGhostKernelReportedBuckets, sizeof(gLixRkGhostKernelReportedBuckets));
+
+    // Initialize the summary before scanning so early ghost alerts carry view/diff counts.
+    IntLixRkCvSummarySet(2,
+                          0x3,
+                          gLixRkExecRegionCount,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0);
 
     if (!IntLixRkScopeIsEmpty(Scope) && Scope->Type == lixRkScopeKernelVaRange)
     {
@@ -2820,12 +3773,27 @@ IntLixRkDetectVmaPtCrossViewScoped(
 
         if (IS_KERNEL_POINTER_LIX(start) && IS_KERNEL_POINTER_LIX(end) && end > start)
         {
-            return IntLixRkDetectVmaPtCrossViewRange(start, end);
+            st = IntLixRkDetectVmaPtCrossViewRange(start, end);
+            goto ghost_done;
         }
     }
 
-    return IntIterateVirtualAddressSpace(gGuest.Mm.SystemCr3,
-                                         IntLixRkKernelVaCallback);
+    st = IntIterateVirtualAddressSpace(gGuest.Mm.SystemCr3,
+                                       IntLixRkKernelVaCallback);
+
+ghost_done:
+    gLixRkGhostScopedModifierId = prevScopedModifierId;
+
+    IntLixRkCvSummarySet(2,
+                          0x3,
+                          gLixRkExecRegionCount,
+                          0,
+                          0,
+                          gLixRkGhostKernelAlertsThisRound,
+                          0,
+                          gLixRkGhostKernelSuppressedThisRound,
+                          0);
+    return st;
 }
 
 
@@ -2857,6 +3825,9 @@ typedef struct _LIX_RK_CV3_SEEN_CRED_ENTRY
 // 单轮 CV‑3 扫描使用的内存缓存: 记录每个 cred GVA 首次出现的位置。
 static LIX_RK_CV3_SEEN_CRED_ENTRY gLixRkCv3SeenCreds[LIX_RK_CV3_MAX_SEEN_CREDS];
 static BOOLEAN gLixRkCv3ScanActive = FALSE;   // used by paged scan
+static DWORD gLixRkCv3TasksScanned = 0;
+static DWORD gLixRkCv3DistinctCreds = 0;
+static DWORD gLixRkCv3SharedRootCreds = 0;
 
 static INTSTATUS
 IntLixRkCredCrossViewTaskCallback(
@@ -2891,6 +3862,8 @@ IntLixRkCredCrossViewTaskCallback(
     {
         return INT_STATUS_SUCCESS;
     }
+
+    gLixRkCv3TasksScanned++;
 
     //
     // 2) 读取基本 UID 信息, 用于判断该 cred 是否具有 root 权限。
@@ -2940,6 +3913,8 @@ IntLixRkCredCrossViewTaskCallback(
             // 每轮扫描对同一 cred 只上报一次，避免对同一 cred 与多个 PID 组合刷屏。
             if (!se->Reported)
             {
+                gLixRkCv3SharedRootCreds++;
+
                 LIX_RK_CRED_PENDING_PAYLOAD payload;
                 memzero(&payload, sizeof(payload));
                 payload.CredGva       = credGva;
@@ -2968,6 +3943,8 @@ IntLixRkCredCrossViewTaskCallback(
         se->FirstPid     = Task->Pid;
         se->FirstRoot    = isRootCred;
         se->Reported     = FALSE;
+
+        gLixRkCv3DistinctCreds++;
     }
 
     return INT_STATUS_SUCCESS;
@@ -2981,12 +3958,31 @@ IntLixRkDetectCredCrossView(
 {
     // Single-pass scan: reset per-scan cache.
     memzero(gLixRkCv3SeenCreds, sizeof(gLixRkCv3SeenCreds));
+    gLixRkCv3TasksScanned = 0;
+    gLixRkCv3DistinctCreds = 0;
+    gLixRkCv3SharedRootCreds = 0;
 
     INTSTATUS status = IntLixTaskIterateTasks(IntLixRkCredCrossViewTaskCallback);
     if (!INT_SUCCESS(status))
     {
         WARNING("[LIX-RK] IntLixTaskIterateTasks for CV-3 cred cross-view failed: 0x%08x\n",
                 status);
+    }
+
+    {
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(3);
+        const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+        const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
+
+        IntLixRkCvSummarySet(3,
+                              0x3,
+                              gLixRkCv3TasksScanned,
+                              gLixRkCv3DistinctCreds,
+                              0,
+                              gLixRkCv3SharedRootCreds,
+                              0,
+                              suppressed,
+                              priorDegrade);
     }
 
     return INT_STATUS_SUCCESS;
@@ -3003,6 +3999,9 @@ IntLixRkDetectCredCrossViewPaged(
     if (!gLixRkCv3ScanActive || NULL == Cursor || NULL == Cursor->Next)
     {
         memzero(gLixRkCv3SeenCreds, sizeof(gLixRkCv3SeenCreds));
+        gLixRkCv3TasksScanned = 0;
+        gLixRkCv3DistinctCreds = 0;
+        gLixRkCv3SharedRootCreds = 0;
         gLixRkCv3ScanActive = TRUE;
     }
 
@@ -3025,6 +4024,20 @@ IntLixRkDetectCredCrossViewPaged(
     if (done)
     {
         gLixRkCv3ScanActive = FALSE;
+
+        LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(3);
+        const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+        const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
+
+        IntLixRkCvSummarySet(3,
+                              0x3,
+                              gLixRkCv3TasksScanned,
+                              gLixRkCv3DistinctCreds,
+                              0,
+                              gLixRkCv3SharedRootCreds,
+                              0,
+                              suppressed,
+                              priorDegrade);
     }
 
     return INT_STATUS_SUCCESS;
@@ -3141,6 +4154,21 @@ IntLixRkDetectFlagsTaskCallback(
     pEvent->ChangeSummary.NewValue = flags;
 
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    {
+        // Best-effort attribution: treat the process as the subject (proc:<name> modifier).
+        QWORD modId = 0;
+        LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+        (void)IntLixRkBaselineGetModifierInfoForTask(Task, &modId, &trust, NULL);
+
+        pEvent->ModifierId    = modId;
+        pEvent->ModifierTrust = (DWORD)trust;
+
+        char modName[64];
+        snprintf(modName, sizeof(modName), "proc:%s", Task->Comm);
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 1, 0x1, Task->Gva);
 
     (void)IntNotifyIntroEvent(introEventRootkitViolation,
                               pEvent,
@@ -3152,7 +4180,8 @@ IntLixRkDetectFlagsTaskCallback(
 
 static BOOLEAN
 IntLixRkShouldReportHiddenSocketThrottled(
-    _In_ QWORD SockGva
+    _In_ QWORD SockGva,
+    _In_ QWORD KeyB
     )
 {
     if (0 == SockGva)
@@ -3179,7 +4208,7 @@ IntLixRkShouldReportHiddenSocketThrottled(
             continue;
         }
 
-        if (pSeen->SockGva == SockGva)
+        if (pSeen->SockGva == SockGva && pSeen->KeyB == KeyB)
         {
 #if LIX_RK_HIDDEN_SOCK_THROTTLE_SEC > 0
             if ((now - pSeen->LastReportTick) < (QWORD)LIX_RK_HIDDEN_SOCK_THROTTLE_SEC)
@@ -3204,6 +4233,7 @@ IntLixRkShouldReportHiddenSocketThrottled(
 
     pNew->Valid          = TRUE;
     pNew->SockGva        = SockGva;
+    pNew->KeyB           = KeyB;
     pNew->LastReportTick = now;
 
     return TRUE;
@@ -3274,16 +4304,28 @@ IntLixRkReportHiddenSocket(
     _In_ const LIX_RK_SOCKET_ENTRY *Entry
     )
 {
-    IntLixRkTrustUpdate(0, lixRkTrustEventHiddenObject);
-
     if (NULL == Entry)
     {
         return;
     }
 
-    if (!IntLixRkShouldReportHiddenSocketThrottled(Entry->SockGva))
+    const QWORD keyB = IntLixRkSocketMakeStableKeyB(Entry);
+
+    if (!IntLixRkShouldReportHiddenSocketThrottled(Entry->SockGva, keyB))
     {
+        IntLixRkCvSummaryAddSuppressed(7, 1);
         return;
+    }
+
+    LIX_TASK_OBJECT *pTask = (Entry->TaskGva != 0) ? IntLixTaskFindByGva(Entry->TaskGva) : NULL;
+    QWORD modId = 0;
+    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+    if (NULL != pTask)
+    {
+        (void)IntLixRkBaselineGetModifierInfoForTask(pTask, &modId, &trust, NULL);
+        IntLixRkTrustUpdate(modId, lixRkTrustEventHiddenObject);
+        // Refresh trust after the update so the emitted event reflects the current state.
+        (void)IntLixRkBaselineGetModifierInfoForTask(pTask, &modId, &trust, NULL);
     }
 
     EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
@@ -3313,8 +4355,6 @@ IntLixRkReportHiddenSocket(
     // 受害者: 若能解析到拥有该 socket 的进程, 则以该进程作为 victim; 否则标记为 internal。
     if (Entry->TaskGva != 0)
     {
-        LIX_TASK_OBJECT *pTask = IntLixTaskFindByGva(Entry->TaskGva);
-
         if (NULL != pTask)
         {
             pEvent->Victim.Type = introObjectTypeProcess;
@@ -3377,6 +4417,39 @@ IntLixRkReportHiddenSocket(
     pEvent->ChangeSummary.NewValue = Entry->SockGva;
 
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    pEvent->ModifierId      = modId;
+    pEvent->ModifierTrust   = (DWORD)trust;
+    if (NULL != pTask)
+    {
+        const char *srcName = NULL;
+        SIZE_T srcLen = 0;
+
+        if (NULL != pTask->ProcName && 0 != pTask->ProcNameLength)
+        {
+            srcName = pTask->ProcName;
+            srcLen = pTask->ProcNameLength;
+        }
+        else
+        {
+            srcName = pTask->Comm;
+            srcLen = strnlen(pTask->Comm, LIX_COMM_SIZE);
+        }
+
+        if (srcLen > 50)
+        {
+            srcLen = 50;
+        }
+
+        char modName[64];
+        snprintf(modName, sizeof(modName), "proc:%.*s", (int)srcLen, (NULL != srcName) ? srcName : "");
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+    else
+    {
+        strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 7, 0x3, Entry->SockGva);
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -3400,10 +4473,9 @@ IntLixRkReportCredShare(
 
     if (!IntLixRkShouldReportCredShareThrottled(Payload->CredGva))
     {
+        IntLixRkCvSummaryAddSuppressed(3, 1);
         return;
     }
-
-    IntLixRkTrustUpdate(0, lixRkTrustEventCredShare);
 
     // 两个持有同一 cred 的进程: 尽可能结构化填充, 避免 daemon 侧依赖 Description。
     LIX_TASK_OBJECT *pFirst  = (0 != Payload->FirstTaskGva)  ? IntLixTaskFindByGva(Payload->FirstTaskGva)  : NULL;
@@ -3411,6 +4483,16 @@ IntLixRkReportCredShare(
 
     // Victim 选择“当前命中”的进程(Second), 其次为 First。
     LIX_TASK_OBJECT *pVictim = (NULL != pSecond) ? pSecond : pFirst;
+
+    QWORD modId = 0;
+    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+    if (NULL != pVictim)
+    {
+        (void)IntLixRkBaselineGetModifierInfoForTask(pVictim, &modId, &trust, NULL);
+        IntLixRkTrustUpdate(modId, lixRkTrustEventCredShare);
+        // Refresh trust after the update so the emitted event reflects the current state.
+        (void)IntLixRkBaselineGetModifierInfoForTask(pVictim, &modId, &trust, NULL);
+    }
 
     EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
     memzero(pEvent, sizeof(*pEvent));
@@ -3474,6 +4556,39 @@ IntLixRkReportCredShare(
     pEvent->ChangeSummary.NewValue = Payload->RootCred ? 1ull : 0ull;
 
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    pEvent->ModifierId      = modId;
+    pEvent->ModifierTrust   = (DWORD)trust;
+    if (NULL != pVictim)
+    {
+        const char *srcName = NULL;
+        SIZE_T srcLen = 0;
+
+        if (NULL != pVictim->ProcName && 0 != pVictim->ProcNameLength)
+        {
+            srcName = pVictim->ProcName;
+            srcLen = pVictim->ProcNameLength;
+        }
+        else
+        {
+            srcName = pVictim->Comm;
+            srcLen = strnlen(pVictim->Comm, LIX_COMM_SIZE);
+        }
+
+        if (srcLen > 50)
+        {
+            srcLen = 50;
+        }
+
+        char modName[64];
+        snprintf(modName, sizeof(modName), "proc:%.*s", (int)srcLen, (NULL != srcName) ? srcName : "");
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+    else
+    {
+        strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 3, 0x3, Payload->CredGva);
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -3487,6 +4602,45 @@ IntLixRkReportCredShare(
 
 
 INTSTATUS
+IntLixRkReportSocketTruthSnapshot(
+    _In_ const LIX_RK_SOCKET_VIEWS *Views
+    )
+{
+    if (NULL == Views)
+    {
+        return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    //
+    // P0-3: “truth snapshot” for sockets – physical FD-based view only.
+    // This is used when CV-7 is disabled, but we still want a best-effort
+    // evidence set after /proc integrity alerts.
+    //
+    // Semantics:
+    //  - View A (logical protocol tables) is unavailable by design;
+    //  - View B (physical FD view) contains the observed sockets.
+    //
+    DWORD degradeReason = rkCvDegradePartialLogical;
+    if (!gGuest.Guest64)
+    {
+        degradeReason |= rkCvDegradeNotSupported;
+    }
+
+    IntLixRkCvSummarySet(7,
+                          0x2,
+                          0,
+                          Views->PhysicalCount,
+                          0,
+                          0,
+                          0,
+                          0,
+                          degradeReason);
+
+    return INT_STATUS_SUCCESS;
+}
+
+
+INTSTATUS
 IntLixRkDetectSocketCrossView(
     _Inout_ LIX_RK_SOCKET_VIEWS *Views
     )
@@ -3496,17 +4650,105 @@ IntLixRkDetectSocketCrossView(
         return INT_STATUS_INVALID_PARAMETER_1;
     }
 
+    const DWORD logicalCount  = Views->LogicalCount;
+    const DWORD physicalCount = Views->PhysicalCount;
+    DWORD hiddenCandidates    = 0;
+    DWORD suppressedCount     = 0;
+    DWORD degradeReason       = 0;
+
     //
     // CV‑7: Socket DKOM
     //  - 视图 A: 协议哈希表 (Views->Logical, 由 tcp_hashinfo / udp_table 构建);
     //  - 视图 B: 生命周期/FD 视图 (Views->Physical, 由所有任务的 FD 表构建);
     //  - 规则: B \ A 代表“从 FD 可见但从协议哈希表不可见”的连接 -> 隐藏 socket 候选。
     //
-    DWORD logicalCount  = Views->LogicalCount;
-    DWORD physicalCount = Views->PhysicalCount;
+
+    //
+    // P0-4: If the logical protocol-table view is incomplete (missing tcp_hashinfo/udp_table
+    // or required offsets), skip reporting B \ A to avoid false positives.
+    // The physical FD view remains useful as supporting evidence.
+    //
+    {
+        if (!gGuest.Guest64)
+        {
+            degradeReason |= rkCvDegradeNotSupported;
+            // Logical protocol tables are not supported; keep the physical FD view as evidence.
+            degradeReason |= rkCvDegradePartialLogical;
+            IntLixRkCvSummarySet(7, 0x2, 0, physicalCount, 0, 0, 0, 0, degradeReason);
+            return INT_STATUS_SUCCESS;
+        }
+
+        // TCP logical view prerequisites.
+        const DWORD offEhash     = LIX_FIELD(Ungrouped, TcpHashinfoEhashOffset);
+        const DWORD offEhashMask = LIX_FIELD(Ungrouped, TcpHashinfoEhashMaskOffset);
+        const DWORD bucketSize   = LIX_FIELD(Ungrouped, InetEhashBucketSize);
+        const DWORD offChain     = LIX_FIELD(Ungrouped, InetEhashBucketChainOffset);
+        const DWORD offHeadFirst = LIX_FIELD(Ungrouped, HlistNullsHeadFirstOffset);
+        const DWORD offNodeNext  = LIX_FIELD(Ungrouped, HlistNullsNodeNextOffset);
+        const DWORD offSkcNode   = LIX_FIELD(Ungrouped, SockSkcNodeOffset);
+
+        const BOOLEAN tcpOffsetsOk = (LIX_RK_CAMI_MISSING_DWORD != offEhash &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offEhashMask &&
+                                      0 != bucketSize &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offChain &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offHeadFirst &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offNodeNext &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offSkcNode);
+        const BOOLEAN tcpSymOk = (0 != IntKsymFindByName("tcp_hashinfo", NULL));
+        const BOOLEAN tcpOk = tcpOffsetsOk && tcpSymOk;
+
+        // UDP logical view prerequisites.
+        const DWORD offHash       = LIX_FIELD(Ungrouped, UdpTableHashOffset);
+        const DWORD offMask       = LIX_FIELD(Ungrouped, UdpTableMaskOffset);
+        const DWORD offHslotHead  = LIX_FIELD(Ungrouped, UdpHslotHeadOffset);
+        const DWORD offHeadFirst2 = LIX_FIELD(Ungrouped, HlistHeadFirstOffset);
+        const DWORD offNodeNext2  = LIX_FIELD(Ungrouped, HlistNodeNextOffset);
+        const DWORD offSkcNode2   = LIX_FIELD(Ungrouped, SockSkcNodeOffset);
+
+        const BOOLEAN udpOffsetsOk = (LIX_RK_CAMI_MISSING_DWORD != offHash &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offMask &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offHslotHead &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offHeadFirst2 &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offNodeNext2 &&
+                                      LIX_RK_CAMI_MISSING_DWORD != offSkcNode2);
+        const BOOLEAN udpSymOk = (0 != IntKsymFindByName("udp_table", NULL));
+        const BOOLEAN udpOk = udpOffsetsOk && udpSymOk;
+
+        if (!tcpOk || !udpOk)
+        {
+            if (!tcpOffsetsOk || !udpOffsetsOk)
+            {
+                degradeReason |= rkCvDegradeMissingOffsets;
+            }
+            if (!tcpSymOk || !udpSymOk)
+            {
+                degradeReason |= rkCvDegradeMissingSymbols;
+            }
+
+            // P0-4: treat an incomplete logical view as unavailable and skip B\A to avoid false positives.
+            degradeReason |= rkCvDegradePartialLogical;
+            IntLixRkCvSummarySet(7, 0x2, 0, physicalCount, 0, 0, 0, 0, degradeReason);
+            return INT_STATUS_SUCCESS;
+        }
+    }
 
     if (0 == logicalCount || 0 == physicalCount)
     {
+        if (0 == logicalCount)
+        {
+            degradeReason |= rkCvDegradePartialLogical;
+        }
+        if (0 == physicalCount)
+        {
+            degradeReason |= rkCvDegradePartialPhysical;
+        }
+
+        const DWORD viewMask =
+            (0 != logicalCount && 0 != physicalCount) ? 0x3 :
+            (0 != physicalCount) ? 0x2 :
+            (0 != logicalCount) ? 0x1 : 0;
+
+        IntLixRkCvSummarySet(7, viewMask, logicalCount, physicalCount, 0, 0, 0, 0, degradeReason);
         return INT_STATUS_SUCCESS;
     }
 
@@ -3539,16 +4781,26 @@ IntLixRkDetectSocketCrossView(
             j++;
         }
 
-        if ((j >= logicalCount || Views->Logical[j].SockGva != physGva) &&
-            alertsThisRound < LIX_RK_CV7_MAX_ALERTS_PER_ROUND)
+        if (j >= logicalCount || Views->Logical[j].SockGva != physGva)
         {
-            // 在逻辑视图中找不到该 sock -> 隐藏 socket 候选。
-            IntLixRkHiddenSocketPendingUpdate(pPhys);
-            alertsThisRound++;
+            hiddenCandidates++;
+
+            if (alertsThisRound < LIX_RK_CV7_MAX_ALERTS_PER_ROUND)
+            {
+                // 在逻辑视图中找不到该 sock -> 隐藏 socket 候选。
+                IntLixRkHiddenSocketPendingUpdate(pPhys);
+                alertsThisRound++;
+            }
+            else
+            {
+                suppressedCount++;
+            }
         }
 
         i++;
     }
+
+    IntLixRkCvSummarySet(7, 0x3, logicalCount, physicalCount, 0, hiddenCandidates, 0, suppressedCount, degradeReason);
 
     return INT_STATUS_SUCCESS;
 }
@@ -3767,6 +5019,27 @@ IntLixRkDetectCredTemplateAbuse(
     pEvent->ChangeSummary.NewValue = gLixRkInitCredTemplateUserCount;
 
     pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+    if (NULL != pVictim)
+    {
+        QWORD modId = 0;
+        LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+        (void)IntLixRkBaselineGetModifierInfoForTask(pVictim, &modId, &trust, NULL);
+        pEvent->ModifierId    = modId;
+        pEvent->ModifierTrust = (DWORD)trust;
+
+        char modName[64];
+        snprintf(modName, sizeof(modName), "proc:%s", pVictim->Comm);
+        strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+    }
+    else
+    {
+        pEvent->ModifierId    = 0;
+        pEvent->ModifierTrust = 0;
+        strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+    }
+
+    IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 9, 0x3, initCredGva);
+    pEvent->Evidence.CrossView.ViewCountB  = (DWORD)gLixRkInitCredTemplateUserCount;
 
     status = IntNotifyIntroEvent(introEventRootkitViolation,
                                  pEvent,
@@ -3787,6 +5060,8 @@ IntLixRkDetectCredTemplateAbusePaged(
     _Out_opt_ BOOLEAN *Completed
     )
 {
+    DWORD degradeReason = 0;
+
     if (NULL == Cursor)
     {
         return INT_STATUS_INVALID_PARAMETER_2;
@@ -3800,6 +5075,9 @@ IntLixRkDetectCredTemplateAbusePaged(
     // 在 guest 初始化完成之前不做任何检查。
     if (!gGuest.GuestInitialized)
     {
+        degradeReason |= rkCvDegradeWarmup;
+        IntLixRkCvSummarySet(9, 0x3, 0, 0, 0, 0, 0, 0, degradeReason);
+
         if (NULL != Completed)
         {
             *Completed = TRUE;
@@ -3811,6 +5089,9 @@ IntLixRkDetectCredTemplateAbusePaged(
     INTSTATUS status = IntLixRkEnsureInitCredTemplateGva(&initCredGva);
     if (!INT_SUCCESS(status) || 0 == initCredGva)
     {
+        degradeReason |= rkCvDegradeMissingSymbols;
+        IntLixRkCvSummarySet(9, 0x3, 0, 0, 0, 0, 0, 0, degradeReason);
+
         if (NULL != Completed)
         {
             *Completed = TRUE;
@@ -3845,72 +5126,116 @@ IntLixRkDetectCredTemplateAbusePaged(
     {
         const QWORD abuseThreshold = 3;
 
-        if (gLixRkInitCredTemplateUserCount > abuseThreshold &&
-            IntLixRkShouldReportCredShareThrottled(initCredGva))
         {
-            EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
-            memzero(pEvent, sizeof(*pEvent));
+            LIX_RK_CV_CONTEXT *ctx = IntLixRkCvGetCtxMutable(9);
+            const DWORD suppressed = (NULL != ctx) ? ctx->Summary.SuppressedCount : 0;
+            const DWORD priorDegrade = (NULL != ctx) ? ctx->Summary.DegradeReason : 0;
 
-            IntAlertFillVersionInfo(&pEvent->Header);
+            IntLixRkCvSummarySet(9,
+                                  0x3,
+                                  1,
+                                  (DWORD)gLixRkInitCredTemplateUserCount,
+                                  (DWORD)gLixRkInitCredTemplateKernelCount,
+                                  (DWORD)gLixRkInitCredTemplateUserCount,
+                                  0,
+                                  suppressed,
+                                  priorDegrade | degradeReason);
+        }
 
-            pEvent->Header.Flags = ALERT_FLAG_LINUX | ALERT_FLAG_ASYNC;
-            if (gGuest.KernelBetaDetections)
+        if (gLixRkInitCredTemplateUserCount > abuseThreshold)
+        {
+            if (IntLixRkShouldReportCredShareThrottled(initCredGva))
             {
-                pEvent->Header.Flags |= ALERT_FLAG_BETA;
-            }
+                EVENT_ROOTKIT_VIOLATION *pEvent = &gAlert.Rootkit;
+                memzero(pEvent, sizeof(*pEvent));
 
-            pEvent->Header.Action  = introGuestNotAllowed;
-            pEvent->Header.Reason  = introReasonNoException;
-            pEvent->Header.MitreID = idRootkit;
+                IntAlertFillVersionInfo(&pEvent->Header);
 
-            pEvent->EventType = rkEventCredSuspiciousShare;
-            pEvent->Severity  = 70;   // 比单纯 stolenTokens+share 更高一点
+                pEvent->Header.Flags = ALERT_FLAG_LINUX | ALERT_FLAG_ASYNC;
+                if (gGuest.KernelBetaDetections)
+                {
+                    pEvent->Header.Flags |= ALERT_FLAG_BETA;
+                }
 
-            memzero(pEvent->RuleId, sizeof(pEvent->RuleId));
-            memzero(pEvent->RuleName, sizeof(pEvent->RuleName));
-            strncpy(pEvent->RuleId,   "RK-CRED-TEMPLATE-ABUSE",   sizeof(pEvent->RuleId)   - 1);
-            strncpy(pEvent->RuleName, "init_cred_template_abuse", sizeof(pEvent->RuleName) - 1);
+                pEvent->Header.Action  = introGuestNotAllowed;
+                pEvent->Header.Reason  = introReasonNoException;
+                pEvent->Header.MitreID = idRootkit;
 
-            pEvent->Victim.Type = introObjectTypeProcess;
+                pEvent->EventType = rkEventCredSuspiciousShare;
+                pEvent->Severity  = 70;   // 比单纯 stolenTokens+share 更高一点
 
-            LIX_TASK_OBJECT *pVictim = NULL;
-            if (0 != gLixRkInitCredTemplateSampleTaskGva)
-            {
-                pVictim = IntLixTaskFindByGva(gLixRkInitCredTemplateSampleTaskGva);
-            }
+                memzero(pEvent->RuleId, sizeof(pEvent->RuleId));
+                memzero(pEvent->RuleName, sizeof(pEvent->RuleName));
+                strncpy(pEvent->RuleId,   "RK-CRED-TEMPLATE-ABUSE",   sizeof(pEvent->RuleId)   - 1);
+                strncpy(pEvent->RuleName, "init_cred_template_abuse", sizeof(pEvent->RuleName) - 1);
 
-            if (NULL != pVictim)
-            {
-                IntAlertFillLixProcess(pVictim, &pEvent->Victim.Process);
+                pEvent->Victim.Type = introObjectTypeProcess;
+
+                LIX_TASK_OBJECT *pVictim = NULL;
+                if (0 != gLixRkInitCredTemplateSampleTaskGva)
+                {
+                    pVictim = IntLixTaskFindByGva(gLixRkInitCredTemplateSampleTaskGva);
+                }
+
+                if (NULL != pVictim)
+                {
+                    IntAlertFillLixProcess(pVictim, &pEvent->Victim.Process);
+                }
+                else
+                {
+                    // 若无法解析, 至少填充 pid。
+                    pEvent->Victim.Process.Valid = TRUE;
+                    pEvent->Victim.Process.Pid   = gLixRkInitCredTemplateSamplePid;
+                }
+
+                pEvent->Originator.Type = introObjectTypeInternal;
+
+                snprintf(pEvent->Description, sizeof(pEvent->Description),
+                         "cred CV-9: init_cred template abuse – %llu user tasks share init_cred "
+                         "(%llu kernel tasks also bound), init_cred_gva=0x%016llx",
+                         (unsigned long long)gLixRkInitCredTemplateUserCount,
+                         (unsigned long long)gLixRkInitCredTemplateKernelCount,
+                         initCredGva);
+
+                pEvent->ChangeSummary.OldValue = initCredGva;
+                pEvent->ChangeSummary.NewValue = gLixRkInitCredTemplateUserCount;
+
+                pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
+                if (NULL != pVictim)
+                {
+                    QWORD modId = 0;
+                    LIX_RK_MODIFIER_TRUST_STATE trust = lixRkModifierTrustUnknown;
+                    (void)IntLixRkBaselineGetModifierInfoForTask(pVictim, &modId, &trust, NULL);
+                    pEvent->ModifierId    = modId;
+                    pEvent->ModifierTrust = (DWORD)trust;
+
+                    char modName[64];
+                    snprintf(modName, sizeof(modName), "proc:%s", pVictim->Comm);
+                    strlcpy(pEvent->ModifierName, modName, sizeof(pEvent->ModifierName));
+                }
+                else
+                {
+                    pEvent->ModifierId    = 0;
+                    pEvent->ModifierTrust = 0;
+                    strlcpy(pEvent->ModifierName, "unknown", sizeof(pEvent->ModifierName));
+                }
+
+                IntLixRkEvidenceInitCrossViewFromCtx(pEvent, 9, 0x3, initCredGva);
+                pEvent->Evidence.CrossView.ViewCountB  = (DWORD)gLixRkInitCredTemplateUserCount;
+
+                status = IntNotifyIntroEvent(introEventRootkitViolation,
+                                             pEvent,
+                                             sizeof(*pEvent));
+                if (!INT_SUCCESS(status))
+                {
+                    WARNING("[WARNING] IntNotifyIntroEvent(introEventRootkitViolation/cred_template_abuse) "
+                            "failed: 0x%08x\n", status);
+                }
             }
             else
             {
-                // 若无法解析, 至少填充 pid。
-                pEvent->Victim.Process.Valid = TRUE;
-                pEvent->Victim.Process.Pid   = gLixRkInitCredTemplateSamplePid;
-            }
-
-            pEvent->Originator.Type = introObjectTypeInternal;
-
-            snprintf(pEvent->Description, sizeof(pEvent->Description),
-                     "cred CV-9: init_cred template abuse – %llu user tasks share init_cred "
-                     "(%llu kernel tasks also bound), init_cred_gva=0x%016llx",
-                     (unsigned long long)gLixRkInitCredTemplateUserCount,
-                     (unsigned long long)gLixRkInitCredTemplateKernelCount,
-                     initCredGva);
-
-            pEvent->ChangeSummary.OldValue = initCredGva;
-            pEvent->ChangeSummary.NewValue = gLixRkInitCredTemplateUserCount;
-
-            pEvent->BaselineVersion = IntLixRkBaselineGetVersion();
-
-            status = IntNotifyIntroEvent(introEventRootkitViolation,
-                                         pEvent,
-                                         sizeof(*pEvent));
-            if (!INT_SUCCESS(status))
-            {
-                WARNING("[WARNING] IntNotifyIntroEvent(introEventRootkitViolation/cred_template_abuse) "
-                        "failed: 0x%08x\n", status);
+                // Throttled (same init_cred too frequent); reflect suppression in the summary.
+                IntLixRkCvSummaryAddSuppressed(9, 1);
             }
         }
 

@@ -10,6 +10,7 @@
 #include <bdvmi/statscollector.h>
 #include <regex>
 #include <chrono>
+#include <cctype>
 #include <codecvt>
 #include <cstdarg>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <functional>
 #include <iomanip>
 #include <locale>
+#include <limits>
 #include <mutex>
 #include <poll.h>
 #include <pthread.h>
@@ -101,6 +103,743 @@ std::u16string utf8ToUtf16( const char *s )
 	}
 
 	return ret;
+}
+
+static uint64_t monotonicMsNow()
+{
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch() )
+	        .count() );
+}
+
+static bool parseBoolWord( const std::string &word, bool &value )
+{
+	std::string v = word;
+	std::transform( v.begin(), v.end(), v.begin(), []( unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+
+	if ( v == "1" || v == "true" || v == "on" || v == "yes" ) {
+		value = true;
+		return true;
+	}
+
+	if ( v == "0" || v == "false" || v == "off" || v == "no" ) {
+		value = false;
+		return true;
+	}
+
+	return false;
+}
+
+static bool parseU32Word( const std::string &word, uint32_t &value )
+{
+	if ( word.empty() )
+		return false;
+
+	char *end = nullptr;
+	const unsigned long parsed = std::strtoul( word.c_str(), &end, 10 );
+	if ( end == word.c_str() || *end != '\0' )
+		return false;
+
+	if ( parsed > std::numeric_limits<uint32_t>::max() )
+		return false;
+
+	value = static_cast<uint32_t>( parsed );
+	return true;
+}
+
+static bool isSafeDebuggerToken( const std::string &token )
+{
+	if ( token.empty() )
+		return false;
+
+	for ( const unsigned char c : token ) {
+		if ( std::isalnum( c ) || c == '_' || c == '-' || c == '.' || c == ':' )
+			continue;
+		return false;
+	}
+
+	return true;
+}
+
+static void setEnvBoolWord( const char *name, bool value )
+{
+	setenv( name, value ? "1" : "0", 1 );
+}
+
+static void setEnvU32Word( const char *name, uint32_t value )
+{
+	char buf[32];
+	snprintf( buf, sizeof( buf ), "%u", value );
+	setenv( name, buf, 1 );
+}
+
+static void applyEptOptRuntimeEnv( const HvmiSettings::EptOptConfig &cfg )
+{
+	setEnvBoolWord( "BDVMI_EPT_OPT_TELEMETRY", cfg.telemetry );
+	setEnvBoolWord( "BDVMI_EPT_OPT_ENABLE", cfg.enable );
+	setEnvBoolWord( "BDVMI_EPT_OPT_DUMP", cfg.dump );
+
+	setEnvU32Word( "BDVMI_EPT_OPT_WINDOW_MS", cfg.openWindowMs );
+	setEnvU32Word( "BDVMI_EPT_OPT_COOLDOWN_MS", cfg.cooldownMs );
+
+	setEnvU32Word( "BDVMI_EPT_OPT_HOT_GFN_THRESHOLD", cfg.hotGfnThreshold );
+	setEnvU32Word( "BDVMI_EPT_OPT_HOT_GFN_EMERGENCY", cfg.hotGfnEmergency );
+
+	setEnvU32Word( "BDVMI_EPT_OPT_BUDGET_MS_PER_TICK", cfg.budgetMsPerTick );
+	setEnvU32Word( "BDVMI_EPT_OPT_MAX_ITEMS_PER_TICK", cfg.maxItemsPerTick );
+
+	setEnvU32Word( "BDVMI_EPT_OPT_TOPK", cfg.topK );
+	setEnvU32Word( "BDVMI_EPT_OPT_MAX_PAGES", cfg.maxPages );
+	setEnvU32Word( "BDVMI_EPT_OPT_WINDOW_SLIDING_MS", cfg.slidingWindowMs );
+	setEnvU32Word( "BDVMI_EPT_OPT_HOT_EXEC_WINDOW_MS", cfg.hotExecWindowMs );
+	setEnvU32Word( "BDVMI_EPT_OPT_HOT_WRITE_WINDOW_MS", cfg.hotWriteWindowMs );
+	setEnvU32Word( "BDVMI_EPT_OPT_HOT_READ_WINDOW_MS", cfg.hotReadWindowMs );
+
+	setEnvBoolWord( "BDVMI_EPT_OPT_AUTO_OPEN_EXEC", cfg.autoOpenExec );
+	setEnvBoolWord( "BDVMI_EPT_OPT_AUTO_OPEN_WRITE", cfg.autoOpenWrite );
+	setEnvBoolWord( "BDVMI_EPT_OPT_AUTO_OPEN_READ", cfg.autoOpenRead );
+}
+
+constexpr uint32_t kEptOptReasonAccessMask  = 0x7U;
+constexpr uint32_t kEptOptReasonFamilyShift = 16U;
+constexpr uint32_t kEptOptReasonFamilyMask  = 0xFFU << kEptOptReasonFamilyShift;
+constexpr uint32_t kEptOptReasonSourceShift = 24U;
+constexpr uint32_t kEptOptReasonSourceMask  = 0xFFU << kEptOptReasonSourceShift;
+constexpr uint16_t kEptOptAnyView           = 0xFFFFU;
+thread_local uint16_t gCurrentEptViolationViewTls = kEptOptAnyView;
+
+static uint16_t currentEptViolationViewTls()
+{
+	return gCurrentEptViolationViewTls;
+}
+
+enum EptOptReasonSource : uint32_t {
+	eptOptReasonSourceUnknown  = 0,
+	eptOptReasonSourceHotExec  = 1,
+	eptOptReasonSourceHotWrite = 2,
+	eptOptReasonSourceHotRead  = 3,
+};
+
+// Family classes used by deferred-verify routing.
+enum EptOptFamilyClass : uint32_t {
+	eptOptFamilyUnknown             = 0,
+	eptOptFamilyInlineExec          = 1,
+	eptOptFamilyStaticWriteAnchors  = 2,
+	eptOptFamilyGenericWrite        = 3,
+	eptOptFamilyGenericRead         = 4,
+	eptOptFamilyInternalGuard       = 5,
+	eptOptFamilyProcessExecMonitor  = 6,
+	eptOptFamilyRuntimeWriteAnchors = 7,
+};
+
+enum class DeferredVerifyMode : uint8_t {
+	Off,
+	Deferred,
+	Force,
+};
+
+enum class HookLifecycleMode : uint8_t {
+	Strict,
+	OneShot,
+	DeferredVerify,
+	PeriodicOnly,
+};
+
+static uint32_t deferredVerifyReasonSource( uint32_t reason )
+{
+	return ( reason & kEptOptReasonSourceMask ) >> kEptOptReasonSourceShift;
+}
+
+static uint32_t deferredVerifyReasonFamily( uint32_t reason )
+{
+	return ( reason & kEptOptReasonFamilyMask ) >> kEptOptReasonFamilyShift;
+}
+
+static bool isRuntimeWriteAnchorName( const std::string &anchorName )
+{
+	static const char *const kRuntimeWriteAnchors[] = {
+		"lsm_hook_heads_hash",
+		"nf_hooks_needed_hash",
+		"init_cred_hash",
+		"proc_modules_fops_hash",
+		"proc_root_fops_hash",
+		"ext4_dir_fops_hash",
+		"proc_net_tcp4_seq_ops_hash",
+		"proc_net_tcp6_seq_ops_hash",
+		"proc_net_udp_seq_ops_hash",
+		"proc_net_udp6_seq_ops_hash",
+	};
+
+	for ( const char *candidate : kRuntimeWriteAnchors ) {
+		if ( anchorName == candidate )
+			return true;
+	}
+
+	return false;
+}
+
+static uint32_t classifyEptViolationFamily( const EVENT_EPT_VIOLATION &info )
+{
+	if ( ( info.Violation & IG_EPT_HOOK_EXECUTE ) != 0 ) {
+		if ( info.Victim.Type == introObjectTypeInternal || info.Victim.Type == introObjectTypeRaw )
+			return eptOptFamilyInternalGuard;
+		if ( info.Victim.Type == introObjectTypeProcess )
+			return eptOptFamilyProcessExecMonitor;
+		return eptOptFamilyInlineExec;
+	}
+
+	if ( ( info.Violation & IG_EPT_HOOK_WRITE ) != 0 ) {
+		switch ( info.Victim.Type ) {
+			case introObjectTypeInternal:
+			case introObjectTypeRaw:
+				return eptOptFamilyInternalGuard;
+			case introObjectTypeSsdt:
+			case introObjectTypeFastIoDispatch:
+			case introObjectTypeDriverObject:
+			case introObjectTypeKmModule:
+			case introObjectTypeIdt:
+			case introObjectTypeGdt:
+			case introObjectTypeIdtr:
+			case introObjectTypeGdtr:
+			case introObjectTypeKmLoggerContext:
+				return eptOptFamilyStaticWriteAnchors;
+			default:
+				return eptOptFamilyGenericWrite;
+		}
+	}
+
+	if ( ( info.Violation & IG_EPT_HOOK_READ ) != 0 )
+		return eptOptFamilyGenericRead;
+
+	return eptOptFamilyUnknown;
+}
+
+static uint32_t classifyRootkitViolationFamily( const EVENT_ROOTKIT_VIOLATION &info )
+{
+	const std::string ruleName = info.RuleName;
+	if ( isRuntimeWriteAnchorName( ruleName ) )
+		return eptOptFamilyRuntimeWriteAnchors;
+
+	if ( info.EventType == rkEventAnchorTamper )
+		return eptOptFamilyStaticWriteAnchors;
+
+	const std::string ruleId = info.RuleId;
+	if ( !ruleId.empty() && ruleId.find( "RK-INLINE-HOOK" ) == 0 )
+		return eptOptFamilyInlineExec;
+
+	if ( ( info.Evidence.ValidFlags & rkEvidenceValidBehavior ) != 0 &&
+	     info.Evidence.Behavior.Operation == rkBehaviorInlineHookExec )
+		return eptOptFamilyInlineExec;
+
+	if ( ( info.Evidence.ValidFlags & rkEvidenceValidAnchor ) != 0 )
+		return eptOptFamilyStaticWriteAnchors;
+
+	return eptOptFamilyUnknown;
+}
+
+static const char *deferredVerifyReasonSourceToString( uint32_t source )
+{
+	switch ( source ) {
+		case eptOptReasonSourceHotExec:
+			return "hot_exec";
+		case eptOptReasonSourceHotWrite:
+			return "hot_write";
+		case eptOptReasonSourceHotRead:
+			return "hot_read";
+		default:
+			return "unknown";
+	}
+}
+
+static bool parseDeferredVerifyModeWord( const std::string &word, DeferredVerifyMode &mode )
+{
+	std::string v = word;
+	std::transform( v.begin(), v.end(), v.begin(), []( unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+
+	if ( v == "off" || v == "disabled" || v == "disable" || v == "none" ) {
+		mode = DeferredVerifyMode::Off;
+		return true;
+	}
+	if ( v == "deferred" || v == "deferred_verify" || v == "deferred-verify" || v == "dv" || v.empty() ) {
+		mode = DeferredVerifyMode::Deferred;
+		return true;
+	}
+	if ( v == "force" || v == "strict" || v == "immediate" || v == "one_shot" || v == "oneshot" ||
+	     v == "one-shot" ) {
+		mode = DeferredVerifyMode::Force;
+		return true;
+	}
+	if ( v == "periodic_only" || v == "periodiconly" || v == "periodic-only" || v == "periodic" ) {
+		mode = DeferredVerifyMode::Off;
+		return true;
+	}
+
+	return false;
+}
+
+static const char *deferredVerifyModeToString( DeferredVerifyMode mode )
+{
+	switch ( mode ) {
+		case DeferredVerifyMode::Off:
+			return "off";
+		case DeferredVerifyMode::Force:
+			return "force";
+		case DeferredVerifyMode::Deferred:
+		default:
+			return "deferred";
+	}
+}
+
+static bool parseHookLifecycleModeWord( const std::string &word, HookLifecycleMode &mode )
+{
+	std::string v = word;
+	std::transform( v.begin(), v.end(), v.begin(), []( unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+
+	if ( v == "strict" || v == "force" || v == "immediate" ) {
+		mode = HookLifecycleMode::Strict;
+		return true;
+	}
+	if ( v == "one_shot" || v == "oneshot" || v == "one-shot" ) {
+		mode = HookLifecycleMode::OneShot;
+		return true;
+	}
+	if ( v == "deferred_verify" || v == "deferred-verify" || v == "deferred" || v == "dv" || v.empty() ) {
+		mode = HookLifecycleMode::DeferredVerify;
+		return true;
+	}
+	if ( v == "periodic_only" || v == "periodiconly" || v == "periodic-only" || v == "periodic" ||
+	     v == "off" || v == "disabled" || v == "disable" || v == "none" ) {
+		mode = HookLifecycleMode::PeriodicOnly;
+		return true;
+	}
+
+	return false;
+}
+
+static const char *hookLifecycleModeToString( HookLifecycleMode mode )
+{
+	switch ( mode ) {
+		case HookLifecycleMode::Strict:
+			return "strict";
+		case HookLifecycleMode::OneShot:
+			return "one_shot";
+		case HookLifecycleMode::PeriodicOnly:
+			return "periodic_only";
+		case HookLifecycleMode::DeferredVerify:
+		default:
+			return "deferred_verify";
+	}
+}
+
+static uint32_t hookLifecycleModeToWireValue( HookLifecycleMode mode )
+{
+	switch ( mode ) {
+		case HookLifecycleMode::Strict:
+			return 0U;
+		case HookLifecycleMode::OneShot:
+			// One-shot must behave as strict from the EPT-open perspective: first violation is required.
+			return 0U;
+		case HookLifecycleMode::DeferredVerify:
+			return 2U;
+		case HookLifecycleMode::PeriodicOnly:
+			return 3U;
+		default:
+			return 2U;
+	}
+}
+
+static uint32_t hookLifecycleWireModePriority( uint32_t wireMode )
+{
+	switch ( wireMode ) {
+		case 0U:
+			return 0U;
+		case 2U:
+			return 1U;
+		case 3U:
+			return 2U;
+		default:
+			return 3U;
+	}
+}
+
+struct DeferredVerifyModeSelection {
+	DeferredVerifyMode mode{ DeferredVerifyMode::Deferred };
+	bool               explicitSourceOverride{ false };
+};
+
+static DeferredVerifyModeSelection deferredVerifyModeFromConfig( const HvmiSettings::EptOptConfig &cfg,
+                                                                 uint32_t sourceClass )
+{
+	std::string modeWord = cfg.deferredVerifyModeDefault;
+	bool        explicitSourceOverride = false;
+
+	switch ( sourceClass ) {
+		case eptOptReasonSourceHotExec:
+			if ( !cfg.deferredVerifyModeHotExec.empty() ) {
+				modeWord = cfg.deferredVerifyModeHotExec;
+				explicitSourceOverride = true;
+			}
+			break;
+		case eptOptReasonSourceHotWrite:
+			if ( !cfg.deferredVerifyModeHotWrite.empty() ) {
+				modeWord = cfg.deferredVerifyModeHotWrite;
+				explicitSourceOverride = true;
+			}
+			break;
+		case eptOptReasonSourceHotRead:
+			if ( !cfg.deferredVerifyModeHotRead.empty() ) {
+				modeWord = cfg.deferredVerifyModeHotRead;
+				explicitSourceOverride = true;
+			}
+			break;
+		case eptOptReasonSourceUnknown:
+			if ( !cfg.deferredVerifyModeUnknown.empty() ) {
+				modeWord = cfg.deferredVerifyModeUnknown;
+				explicitSourceOverride = true;
+			}
+			break;
+		default:
+			break;
+	}
+
+	DeferredVerifyMode mode = DeferredVerifyMode::Deferred;
+	if ( parseDeferredVerifyModeWord( modeWord, mode ) )
+		return DeferredVerifyModeSelection{ mode, explicitSourceOverride };
+
+	return DeferredVerifyModeSelection{ DeferredVerifyMode::Deferred, explicitSourceOverride };
+}
+
+static std::string selectSourceScopedCommand( uint32_t sourceClass, const std::string &unknownCmd,
+                                              const std::string &hotReadCmd, const std::string &hotWriteCmd,
+                                              const std::string &hotExecCmd, const std::string &fallbackCmd )
+{
+	switch ( sourceClass ) {
+		case eptOptReasonSourceHotExec:
+			if ( !hotExecCmd.empty() )
+				return hotExecCmd;
+			break;
+		case eptOptReasonSourceHotWrite:
+			if ( !hotWriteCmd.empty() )
+				return hotWriteCmd;
+			break;
+		case eptOptReasonSourceHotRead:
+			if ( !hotReadCmd.empty() )
+				return hotReadCmd;
+			break;
+		case eptOptReasonSourceUnknown:
+			if ( !unknownCmd.empty() )
+				return unknownCmd;
+			break;
+		default:
+			break;
+	}
+
+	return fallbackCmd;
+}
+
+static const HvmiSettings::EptOptConfig::DeferredVerifyFamilyPolicy *
+findDeferredVerifyFamilyPolicy( const HvmiSettings::EptOptConfig &cfg, uint32_t familyClass )
+{
+	for ( const auto &policy : cfg.deferredVerifyFamilies ) {
+		if ( policy.id == familyClass )
+			return &policy;
+	}
+
+	return nullptr;
+}
+
+static HvmiSettings::EptOptConfig::DeferredVerifyFamilyPolicy *
+findDeferredVerifyFamilyPolicyMutable( HvmiSettings::EptOptConfig &cfg, uint32_t familyClass )
+{
+	for ( auto &policy : cfg.deferredVerifyFamilies ) {
+		if ( policy.id == familyClass )
+			return &policy;
+	}
+
+	return nullptr;
+}
+
+static HvmiSettings::EptOptConfig::DeferredVerifyFamilyPolicy &
+ensureDeferredVerifyFamilyPolicy( HvmiSettings::EptOptConfig &cfg, uint32_t familyClass )
+{
+	auto *existing = findDeferredVerifyFamilyPolicyMutable( cfg, familyClass );
+	if ( existing )
+		return *existing;
+
+	HvmiSettings::EptOptConfig::DeferredVerifyFamilyPolicy p{};
+	p.id = familyClass;
+	cfg.deferredVerifyFamilies.push_back( p );
+	return cfg.deferredVerifyFamilies.back();
+}
+
+static void compactDeferredVerifyFamilyPolicies( HvmiSettings::EptOptConfig &cfg )
+{
+	auto &families = cfg.deferredVerifyFamilies;
+	families.erase( std::remove_if( families.begin(), families.end(),
+	                                []( const auto &policy ) {
+		                                return policy.mode.empty() && policy.command.empty() &&
+		                                       policy.crossViewCommand.empty() &&
+		                                       policy.lifecycleCommand.empty();
+	                                } ),
+	                families.end() );
+}
+
+static HookLifecycleMode defaultHookLifecycleModeForFamily( uint32_t familyClass )
+{
+	switch ( familyClass ) {
+		case eptOptFamilyInlineExec:
+		case eptOptFamilyRuntimeWriteAnchors:
+			return HookLifecycleMode::DeferredVerify;
+		case eptOptFamilyStaticWriteAnchors:
+		case eptOptFamilyInternalGuard:
+		case eptOptFamilyProcessExecMonitor:
+			return HookLifecycleMode::Strict;
+		case eptOptFamilyGenericWrite:
+		case eptOptFamilyGenericRead:
+		case eptOptFamilyUnknown:
+		default:
+			return HookLifecycleMode::DeferredVerify;
+	}
+}
+
+static HookLifecycleMode resolveHookLifecycleModeForFamily(
+    const HvmiSettings::EptOptConfig &cfg,
+    const std::unordered_map<uint32_t, std::string> &modeOverrides,
+    uint32_t familyClass )
+{
+	HookLifecycleMode mode = defaultHookLifecycleModeForFamily( familyClass );
+
+	const auto *cfgFamilyPolicy = findDeferredVerifyFamilyPolicy( cfg, familyClass );
+	if ( cfgFamilyPolicy && !cfgFamilyPolicy->mode.empty() ) {
+		HookLifecycleMode parsed = HookLifecycleMode::DeferredVerify;
+		if ( parseHookLifecycleModeWord( cfgFamilyPolicy->mode, parsed ) )
+			mode = parsed;
+	}
+
+	const auto itOverride = modeOverrides.find( familyClass );
+	if ( itOverride != modeOverrides.end() ) {
+		HookLifecycleMode parsed = HookLifecycleMode::DeferredVerify;
+		if ( parseHookLifecycleModeWord( itOverride->second, parsed ) )
+			mode = parsed;
+	}
+
+	return mode;
+}
+
+struct HookLifecycleCommands {
+	std::string enable{};
+	std::string disable{};
+	std::string disableAnchor{};
+};
+
+static std::string trimCopy( const std::string &word )
+{
+	constexpr char kIgnored[] = "\n\r\t ";
+	const size_t first = word.find_first_not_of( kIgnored );
+	if ( first == std::string::npos )
+		return std::string{};
+
+	const size_t last = word.find_last_not_of( kIgnored );
+	return word.substr( first, last - first + 1U );
+}
+
+static bool splitCommandPair( const std::string &spec, const std::string &sep, std::string &lhs, std::string &rhs )
+{
+	const size_t pos = spec.find( sep );
+	if ( pos == std::string::npos )
+		return false;
+
+	lhs = trimCopy( spec.substr( 0, pos ) );
+	rhs = trimCopy( spec.substr( pos + sep.size() ) );
+	return !lhs.empty() && !rhs.empty();
+}
+
+static bool endsWith( const std::string &value, const std::string &suffix )
+{
+	return value.size() >= suffix.size() &&
+	       value.compare( value.size() - suffix.size(), suffix.size(), suffix ) == 0;
+}
+
+static bool replaceAllInPlace( std::string &value, const std::string &token, const std::string &with )
+{
+	if ( token.empty() )
+		return false;
+
+	bool changed = false;
+	size_t pos = 0;
+	while ( ( pos = value.find( token, pos ) ) != std::string::npos ) {
+		value.replace( pos, token.size(), with );
+		pos += with.size();
+		changed = true;
+	}
+
+	return changed;
+}
+
+static bool parseHookLifecycleCommandSpec( const std::string &specWord, HookLifecycleCommands &commands )
+{
+	commands = HookLifecycleCommands{};
+	const std::string spec = trimCopy( specWord );
+	if ( spec.empty() || spec == "-" )
+		return false;
+
+	std::string lhs;
+	std::string rhs;
+	if ( splitCommandPair( spec, "=>", lhs, rhs ) || splitCommandPair( spec, "|", lhs, rhs ) ) {
+		commands.enable = lhs;
+		commands.disable = rhs;
+		return true;
+	}
+
+	if ( spec.rfind( "enable:", 0 ) == 0 ) {
+		commands.enable = trimCopy( spec.substr( sizeof( "enable:" ) - 1U ) );
+		return !commands.enable.empty();
+	}
+	if ( spec.rfind( "disable:", 0 ) == 0 ) {
+		commands.disable = trimCopy( spec.substr( sizeof( "disable:" ) - 1U ) );
+		return !commands.disable.empty();
+	}
+
+	if ( spec.find( "{state}" ) != std::string::npos ||
+	     spec.find( "%STATE%" ) != std::string::npos ||
+	     spec.find( "%state%" ) != std::string::npos )
+	{
+		commands.enable = spec;
+		commands.disable = spec;
+		(void)replaceAllInPlace( commands.enable, "{state}", "enable" );
+		(void)replaceAllInPlace( commands.enable, "%STATE%", "enable" );
+		(void)replaceAllInPlace( commands.enable, "%state%", "enable" );
+		(void)replaceAllInPlace( commands.disable, "{state}", "disable" );
+		(void)replaceAllInPlace( commands.disable, "%STATE%", "disable" );
+		(void)replaceAllInPlace( commands.disable, "%state%", "disable" );
+		return !commands.enable.empty() && !commands.disable.empty();
+	}
+
+	if ( endsWith( spec, "_enable" ) ) {
+		commands.enable = spec;
+		commands.disable = spec;
+		const size_t pos = commands.disable.rfind( "_enable" );
+		commands.disable.replace( pos, sizeof( "_enable" ) - 1U, "_disable" );
+		return true;
+	}
+	if ( endsWith( spec, "_disable" ) ) {
+		commands.enable = spec;
+		commands.disable = spec;
+		const size_t pos = commands.enable.rfind( "_disable" );
+		commands.enable.replace( pos, sizeof( "_disable" ) - 1U, "_enable" );
+		return true;
+	}
+
+	return false;
+}
+
+static HookLifecycleCommands defaultHookLifecycleCommandsForFamily( uint32_t familyClass )
+{
+	HookLifecycleCommands commands;
+
+	switch ( familyClass ) {
+		case eptOptFamilyInlineExec:
+			commands.enable = "!rk_inline_exec_enable";
+			commands.disable = "!rk_inline_exec_disable";
+			break;
+		case eptOptFamilyStaticWriteAnchors:
+		case eptOptFamilyRuntimeWriteAnchors:
+			commands.enable = "!rk_bl_enable";
+			commands.disable = "!rk_bl_disable";
+			commands.disableAnchor = "!rk_bl_anchor_monitor_disable {anchor}";
+			break;
+		default:
+			break;
+	}
+
+	return commands;
+}
+
+static HookLifecycleCommands resolveHookLifecycleCommandsForFamily(
+    const HvmiSettings::EptOptConfig &cfg,
+    const std::unordered_map<uint32_t, std::string> &lifecycleCommandOverrides,
+    uint32_t familyClass )
+{
+	HookLifecycleCommands commands = defaultHookLifecycleCommandsForFamily( familyClass );
+
+	std::string customSpec;
+	const auto *cfgFamilyPolicy = findDeferredVerifyFamilyPolicy( cfg, familyClass );
+	if ( cfgFamilyPolicy && !cfgFamilyPolicy->lifecycleCommand.empty() )
+		customSpec = cfgFamilyPolicy->lifecycleCommand;
+
+	const auto itOverride = lifecycleCommandOverrides.find( familyClass );
+	if ( itOverride != lifecycleCommandOverrides.end() )
+		customSpec = itOverride->second;
+
+	if ( !customSpec.empty() ) {
+		HookLifecycleCommands customCommands;
+		if ( parseHookLifecycleCommandSpec( customSpec, customCommands ) ) {
+			if ( !customCommands.enable.empty() )
+				commands.enable = customCommands.enable;
+			if ( !customCommands.disable.empty() )
+				commands.disable = customCommands.disable;
+			if ( !customCommands.disableAnchor.empty() )
+				commands.disableAnchor = customCommands.disableAnchor;
+		}
+	}
+
+	return commands;
+}
+
+static std::string materializeLifecycleCommand( const std::string &commandTemplate, const std::string &anchorName )
+{
+	if ( commandTemplate.empty() )
+		return std::string{};
+
+	std::string command = commandTemplate;
+
+	const bool needsAnchor =
+	    command.find( "{anchor}" ) != std::string::npos ||
+	    command.find( "%ANCHOR%" ) != std::string::npos ||
+	    command.find( "%anchor%" ) != std::string::npos;
+
+	if ( !needsAnchor )
+		return command;
+
+	if ( !isSafeDebuggerToken( anchorName ) )
+		return std::string{};
+
+	(void)replaceAllInPlace( command, "{anchor}", anchorName );
+	(void)replaceAllInPlace( command, "%ANCHOR%", anchorName );
+	(void)replaceAllInPlace( command, "%anchor%", anchorName );
+	return command;
+}
+
+static bool commandTemplateUsesAnchor( const std::string &commandTemplate )
+{
+	return commandTemplate.find( "{anchor}" ) != std::string::npos ||
+	       commandTemplate.find( "%ANCHOR%" ) != std::string::npos ||
+	       commandTemplate.find( "%anchor%" ) != std::string::npos;
+}
+
+static uint64_t deferredVerifyPageKey( uint16_t view, uint64_t gfn, uint32_t reason )
+{
+	const uint64_t accessClass = static_cast<uint64_t>( reason & kEptOptReasonAccessMask );
+	const uint64_t familyClass = static_cast<uint64_t>( deferredVerifyReasonFamily( reason ) );
+	const uint64_t sourceClass = static_cast<uint64_t>( deferredVerifyReasonSource( reason ) );
+
+	// 64-bit mix to keep per-page/access/source throttling keys stable with low collision risk.
+	uint64_t h = std::hash<uint64_t>{}( gfn );
+	h ^= std::hash<uint16_t>{}( view ) + 0x9e3779b97f4a7c15ULL + ( h << 6 ) + ( h >> 2 );
+	h ^= std::hash<uint64_t>{}( accessClass ) + 0x9e3779b97f4a7c15ULL + ( h << 6 ) + ( h >> 2 );
+	h ^= std::hash<uint64_t>{}( familyClass ) + 0x9e3779b97f4a7c15ULL + ( h << 6 ) + ( h >> 2 );
+	h ^= std::hash<uint64_t>{}( sourceClass ) + 0x9e3779b97f4a7c15ULL + ( h << 6 ) + ( h >> 2 );
+	return h;
+}
+
+static uint64_t deferredVerifyFamilyHintKey( uint16_t view, uint64_t gfn, uint32_t accessClass )
+{
+	const uint64_t accessBits = static_cast<uint64_t>( accessClass & kEptOptReasonAccessMask );
+	uint64_t       h = std::hash<uint64_t>{}( gfn );
+	h ^= std::hash<uint16_t>{}( view ) + 0x9e3779b97f4a7c15ULL + ( h << 6 ) + ( h >> 2 );
+	h ^= std::hash<uint64_t>{}( accessBits ) + 0x9e3779b97f4a7c15ULL + ( h << 6 ) + ( h >> 2 );
+	return h;
 }
 
 	static void trim( std::string &str )
@@ -535,6 +1274,9 @@ IntrocoreManager::IntrocoreManager( bdvmi::Driver &driver, bdvmi::EventManager &
 
 	iface_.GetEPTPageProtection = IntGetEPTPageProtection;
 	iface_.SetEPTPageProtection = IntSetEPTPageProtection;
+	iface_.EptOptRequestOpen    = IntEptOptRequestOpen;
+	iface_.EptOptRegisterHookPage   = IntEptOptRegisterHookPage;
+	iface_.EptOptUnregisterHookPage = IntEptOptUnregisterHookPage;
 	iface_.RegisterEPTHandler   = IntRegisterEPTHandler;
 	iface_.UnregisterEPTHandler = IntUnregisterEPTHandler;
 
@@ -634,6 +1376,7 @@ IntrocoreManager::IntrocoreManager( bdvmi::Driver &driver, bdvmi::EventManager &
 		debugCommandsThread_.start( &IntrocoreManager::debugCommandsCallback, this );
 
 	disableQueryHeap = settings_.disableQueryHeap_;
+	syncEptOptRuntimeEnv();
 
 	// Driver::maxGPFN() computes and caches the MAXGPFN value which is important
 	// given the way it operates (maps and unmaps a range of guest pages). We call
@@ -759,6 +1502,18 @@ bool IntrocoreManager::disableIntrocore()
 	if ( !introEnabled_ || guestNotRunning_ )
 		return true; // already disabled or pointless to try to disable it
 
+	// If the domain is already crashed/destroyed, calling into introcore's disable/uninit path can trigger
+	// register queries (via xc_domain_hvm_getcontext_partial) that fail with EINVAL and lead to BugCheck/abort.
+	// Probe basic register access first; if it fails, mark the guest as not running and skip the heavy teardown.
+	{
+		bdvmi::Registers regs;
+		if ( !driver_.registers( 0, regs ) ) {
+			guestNotRunning_ = true;
+			introEnabled_    = false;
+			return true;
+		}
+	}
+
 	eventManager_.stop();
 	std::thread collector( &IntrocoreManager::collectEvents, this );
 
@@ -862,41 +1617,45 @@ bool IntrocoreManager::newGuestNotification()
 		// Linux rootkit baseline (new persistence format):
 		//  - baseline is managed inside introcore and persisted via `!rk_bl_save/!rk_bl_load`
 		//    (default: /var/lib/hvmi/baseline/baseline.json + sidecars).
-		//  - on introspection start, auto-load the baseline if the default file exists;
-		//    otherwise keep static anchor checks disabled (administrator can create it on a clean snapshot).
+		//  - if rootkit eventing is disabled by policy, skip baseline auto-load to keep startup lightweight.
 		//
-		{
+		if ( introspectionOptions & INTRO_OPT_EVENT_ROOTKIT ) {
 			const char *baselinePath = "/var/lib/hvmi/baseline/baseline.json";
-			std::ifstream ifs(baselinePath);
+			std::ifstream ifs( baselinePath );
 
-			if (ifs.is_open())
-			{
-				bdvmi::logger << bdvmi::INFO
-				              << "HVMI rootkit baseline: loading baseline from '" << baselinePath << "'"
-				              << std::flush;
+			if ( ifs.is_open() ) {
+				bdvmi::logger << bdvmi::INFO << "HVMI rootkit baseline: loading baseline from '" << baselinePath
+				              << "'" << std::flush;
 
-				const INTSTATUS st = runIntroCommand("!rk_bl_load");
-				if (!INT_SUCCESS(st))
-				{
+				const INTSTATUS st = runIntroCommand( "!rk_bl_load" );
+				if ( !INT_SUCCESS( st ) ) {
 					bdvmi::logger << bdvmi::ERROR
 					              << "HVMI rootkit baseline: load failed (0x" << std::hex << std::showbase << st
 					              << "); static anchor checks will remain disabled"
 					              << std::flush;
-					(void)runIntroCommand("!rk_bl_disable");
+					(void)runIntroCommand( "!rk_bl_disable" );
 				}
-			}
-			else
-			{
+			} else {
 				bdvmi::logger << bdvmi::WARNING
 				              << "HVMI rootkit baseline: baseline file '" << baselinePath
 				              << "' not found; static anchor checks remain disabled. "
 				              << "Create it on a clean snapshot using !rk_bl_capture_t0 + !rk_bl_save."
 				              << std::flush;
-				(void)runIntroCommand("!rk_bl_disable");
+				(void)runIntroCommand( "!rk_bl_disable" );
 			}
+		} else {
+			bdvmi::logger << bdvmi::INFO
+			              << "HVMI rootkit baseline: rootkit events are disabled by policy; skipping baseline "
+			                 "auto-load and disabling rootkit-heavy runtime checks."
+			              << std::flush;
+			(void)runIntroCommand( "!rk_bl_disable" );
+			(void)runIntroCommand( "!rk_cv_disable" );
+			(void)runIntroCommand( "!rk_inline_exec_disable" );
+			(void)runIntroCommand( "!rk_detour_wp_disable" );
 		}
 
 	updateExceptions();
+	applyHookLifecyclePolicies();
 
 	return true;
 }
@@ -925,7 +1684,8 @@ IntrocoreManager::CRWrite( DWORD CpuNumber, DWORD Cr, QWORD OldValue, QWORD NewV
 }
 //EPT违规事件回调函数
 INTSTATUS
-IntrocoreManager::EPTViolation( QWORD PhysicalAddress, QWORD VirtualAddress, DWORD CpuNumber, INTRO_ACTION *Action,
+IntrocoreManager::EPTViolation( QWORD PhysicalAddress, QWORD VirtualAddress, WORD View, DWORD CpuNumber,
+                                INTRO_ACTION *Action,
                                 BYTE Type, const bdvmi::Registers &regs, bdvmi::EmulatorContext &emulatorCtx )
 {
 	INTSTATUS                     ret      = INT_STATUS_UNSUCCESSFUL;
@@ -941,7 +1701,14 @@ IntrocoreManager::EPTViolation( QWORD PhysicalAddress, QWORD VirtualAddress, DWO
 
 	emulatorCtx_.reset();
 
+	const uint16_t previousViewTls = currentEptViolationViewTls();
+	gCurrentEptViolationViewTls    = View;
+
+	const uint32_t previousView = currentEptViolationView_.load( std::memory_order_relaxed );
+	currentEptViolationView_.store( View, std::memory_order_relaxed );
 	ret = callback( this, PhysicalAddress, 0, VirtualAddress, CpuNumber, Action, Type );
+	currentEptViolationView_.store( previousView, std::memory_order_relaxed );
+	gCurrentEptViolationViewTls = previousViewTls;
 
 	emulatorCtx = emulatorCtx_;
 
@@ -1209,10 +1976,16 @@ INTSTATUS IntrocoreManager::IntQueryGuestInfo( void *GuestHandle, DWORD InfoClas
 			bdvmi::Registers            regs;
 			std::lock_guard<std::mutex> lock( pim->cacheMutex_ );
 
-			if ( pim->driver_.isMsrCached( __msr->MsrId ) && pim->regsCached( vcpu ) )
-				regs = pim->vcpuRegsCache_[vcpu].second;
-			else if ( !pim->driver_.registers( vcpu, regs ) )
-				return INT_STATUS_UNSUCCESSFUL;
+				if ( pim->driver_.isMsrCached( __msr->MsrId ) && pim->regsCached( vcpu ) )
+					regs = pim->vcpuRegsCache_[vcpu].second;
+				else if ( !pim->driver_.registers( vcpu, regs ) ) {
+					// During guest shutdown/reboot the domain may already be gone; returning failure here
+					// can trigger an introcore BugCheck (IntGetGprs hard-fails on query errors).
+					// Provide zeroed registers in that case so teardown can complete gracefully.
+					if ( !pim->guestNotRunning_ )
+						return INT_STATUS_UNSUCCESSFUL;
+					regs = bdvmi::Registers{};
+				}
 
 			switch ( __msr->MsrId ) {
 				case IG_IA32_SYSENTER_CS:
@@ -1258,8 +2031,11 @@ INTSTATUS IntrocoreManager::IntQueryGuestInfo( void *GuestHandle, DWORD InfoClas
 			uint64_t *       idt_base = static_cast<uint64_t *>( Buffer );
 			bdvmi::Registers regs;
 
-			if ( !pim->driver_.registers( vcpu, regs ) )
-				return INT_STATUS_UNSUCCESSFUL;
+				if ( !pim->driver_.registers( vcpu, regs ) ) {
+					if ( !pim->guestNotRunning_ )
+						return INT_STATUS_UNSUCCESSFUL;
+					regs = bdvmi::Registers{};
+				}
 
 			if ( sizeof( *idt_base ) != BufferLength ) {
 				bdvmi::logger << bdvmi::ERROR << "IDT BufferLength is not correct! (" << std::dec
@@ -1279,10 +2055,13 @@ INTSTATUS IntrocoreManager::IntQueryGuestInfo( void *GuestHandle, DWORD InfoClas
 			bdvmi::Registers            regs;
 			std::lock_guard<std::mutex> lock( pim->cacheMutex_ );
 
-			if ( pim->regsCached( vcpu ) )
-				regs = pim->vcpuRegsCache_[vcpu].second;
-			else if ( !pim->driver_.registers( vcpu, regs ) )
-				return INT_STATUS_UNSUCCESSFUL;
+				if ( pim->regsCached( vcpu ) )
+					regs = pim->vcpuRegsCache_[vcpu].second;
+				else if ( !pim->driver_.registers( vcpu, regs ) ) {
+					if ( !pim->guestNotRunning_ )
+						return INT_STATUS_UNSUCCESSFUL;
+					regs = bdvmi::Registers{};
+				}
 
 			if ( sizeof( *cs_type ) != BufferLength ) {
 				bdvmi::logger << bdvmi::ERROR << "CS_TYPE BufferLength is not correct! (" << std::dec
@@ -1320,10 +2099,15 @@ INTSTATUS IntrocoreManager::IntQueryGuestInfo( void *GuestHandle, DWORD InfoClas
 			bdvmi::Registers            regs;
 			std::lock_guard<std::mutex> lock( pim->cacheMutex_ );
 
-			if ( InfoClass == IG_QUERY_INFO_CLASS_REGISTER_STATE_GPRS && pim->regsCached( vcpu ) )
-				regs = pim->vcpuRegsCache_[vcpu].second;
-			else if ( !pim->driver_.registers( vcpu, regs ) )
-				return INT_STATUS_UNSUCCESSFUL;
+				if ( InfoClass == IG_QUERY_INFO_CLASS_REGISTER_STATE_GPRS && pim->regsCached( vcpu ) )
+					regs = pim->vcpuRegsCache_[vcpu].second;
+				else if ( !pim->driver_.registers( vcpu, regs ) ) {
+					// Avoid triggering introcore BugCheck on reboot/destroy paths: when the domain is
+					// already gone, register queries may fail with EINVAL; return dummy regs instead.
+					if ( !pim->guestNotRunning_ )
+						return INT_STATUS_UNSUCCESSFUL;
+					regs = bdvmi::Registers{};
+				}
 
 			introArch->Rax      = regs.rax;
 			introArch->Rcx      = regs.rcx;
@@ -1428,10 +2212,13 @@ INTSTATUS IntrocoreManager::IntQueryGuestInfo( void *GuestHandle, DWORD InfoClas
 			DWORD *          csRing = static_cast<DWORD *>( Buffer );
 			bdvmi::Registers regs;
 
-			if ( pim->regsCached( vcpu ) )
-				regs = pim->vcpuRegsCache_[vcpu].second;
-			else if ( !pim->driver_.registers( vcpu, regs ) )
-				return INT_STATUS_UNSUCCESSFUL;
+				if ( pim->regsCached( vcpu ) )
+					regs = pim->vcpuRegsCache_[vcpu].second;
+				else if ( !pim->driver_.registers( vcpu, regs ) ) {
+					if ( !pim->guestNotRunning_ )
+						return INT_STATUS_UNSUCCESSFUL;
+					regs = bdvmi::Registers{};
+				}
 
 			*csRing = ( regs.cs_arbytes >> 5 ) & 3;
 
@@ -1448,8 +2235,11 @@ INTSTATUS IntrocoreManager::IntQueryGuestInfo( void *GuestHandle, DWORD InfoClas
 			    mem_event (by sizeof(INTRO_SEG_REGS)), requiring _much_
 			    more space in the ring buffer.
 			*/
-			if ( !pim->driver_.registers( vcpu, regs ) )
-				return INT_STATUS_UNSUCCESSFUL;
+				if ( !pim->driver_.registers( vcpu, regs ) ) {
+					if ( !pim->guestNotRunning_ )
+						return INT_STATUS_UNSUCCESSFUL;
+					regs = bdvmi::Registers{};
+				}
 
 			isr->CsBase     = regs.cs_base;
 			isr->CsLimit    = regs.cs_limit;
@@ -1759,6 +2549,227 @@ INTSTATUS IntrocoreManager::IntSetEPTPageProtection( void *GuestHandle, DWORD Ep
 	bool r = Read, w = Write, x = Execute;
 	if ( !pim->driver_.setPageProtection( static_cast<unsigned long>( Address ), r, w, x, EptIndex ) )
 		return INT_STATUS_UNSUCCESSFUL;
+
+	return INT_STATUS_SUCCESS;
+}
+
+INTSTATUS IntrocoreManager::IntEptOptRequestOpen( void *GuestHandle, DWORD EptIndex, QWORD Address,
+                                                  IG_EPT_ACCESS Access, DWORD WindowMs, DWORD Reason,
+                                                  DWORD Family )
+{
+	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );
+	if ( !pim )
+		return INT_STATUS_UNSUCCESSFUL;
+
+	const uint32_t accessMask = static_cast<uint32_t>( Access ) & 0x7U;
+	if ( accessMask == 0U )
+		return INT_STATUS_INVALID_PARAMETER_4;
+
+	// Best-effort lifecycle policy gating on explicit OPEN requests.
+	uint32_t familyClass = static_cast<uint32_t>( Family );
+	if ( familyClass == eptOptFamilyUnknown )
+		familyClass = deferredVerifyReasonFamily( static_cast<uint32_t>( Reason ) );
+	if ( familyClass == eptOptFamilyUnknown ) {
+		if ( ( accessMask & 0x4U ) != 0U )
+			familyClass = eptOptFamilyInlineExec;
+		else if ( ( accessMask & 0x2U ) != 0U )
+			familyClass = eptOptFamilyGenericWrite;
+		else if ( ( accessMask & 0x1U ) != 0U )
+			familyClass = eptOptFamilyGenericRead;
+	}
+
+	HookLifecycleMode lifecycleMode = defaultHookLifecycleModeForFamily( familyClass );
+	{
+		std::lock_guard<std::mutex> lock( pim->hookLifecycleMutex_ );
+		const auto it = pim->hookLifecycleEffectiveModeByFamily_.find( familyClass );
+		if ( it != pim->hookLifecycleEffectiveModeByFamily_.end() ) {
+			lifecycleMode = static_cast<HookLifecycleMode>( it->second );
+		}
+	}
+
+	// Keep lifecycle semantics consistent with hard-mode behavior:
+	// only DEFERRED_VERIFY is allowed to request OPEN.
+	if ( lifecycleMode == HookLifecycleMode::PeriodicOnly || lifecycleMode == HookLifecycleMode::Strict ||
+	     lifecycleMode == HookLifecycleMode::OneShot )
+		return INT_STATUS_NOT_SUPPORTED;
+
+	// Honor IG_CURRENT_EPT (0xFFFFFFFF) by using the view from the currently dispatched EPT violation.
+	// This keeps introcore call-sites simple and avoids relying on per-VCPU view bookkeeping.
+	uint16_t view = static_cast<uint16_t>( EptIndex & 0xFFFFU );
+	if ( EptIndex == IG_CURRENT_EPT ) {
+		view = currentEptViolationViewTls();
+		if ( view == kEptOptAnyView )
+			view = static_cast<uint16_t>( pim->currentEptViolationView_.load( std::memory_order_relaxed ) & 0xFFFFU );
+		// Fail closed if no reliable view is available; opening view 0 could target the wrong EPT.
+		if ( view == 0xFFFFU )
+			return INT_STATUS_NOT_SUPPORTED;
+	}
+	const uint64_t gfn  = Address >> 12;
+
+	if ( pim->eventManager_.requestEptOpen( view, gfn, accessMask, static_cast<uint32_t>( WindowMs ),
+	                                        static_cast<uint32_t>( Reason ), static_cast<uint32_t>( Family ) ) )
+	{
+		if ( lifecycleMode == HookLifecycleMode::OneShot ) {
+			pim->handleHookLifecycleTrigger( familyClass, view, gfn, accessMask );
+		}
+		return INT_STATUS_SUCCESS;
+	}
+
+	return INT_STATUS_NOT_SUPPORTED;
+}
+
+INTSTATUS IntrocoreManager::IntEptOptRegisterHookPage( void *GuestHandle, DWORD EptIndex, QWORD Address,
+                                                       IG_EPT_ACCESS Access, DWORD Family, DWORD Mode )
+{
+	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );
+	if ( !pim )
+		return INT_STATUS_UNSUCCESSFUL;
+
+	std::lock_guard<std::mutex> registrationLock( pim->hookLifecycleRegistrationMutex_ );
+
+	const uint32_t accessMask = static_cast<uint32_t>( Access ) & 0x7U;
+	if ( accessMask == 0U )
+		return INT_STATUS_INVALID_PARAMETER_4;
+
+	uint16_t view = static_cast<uint16_t>( EptIndex & 0xFFFFU );
+	if ( EptIndex == IG_CURRENT_EPT ) {
+		view = currentEptViolationViewTls();
+		if ( view == kEptOptAnyView )
+			view = static_cast<uint16_t>( pim->currentEptViolationView_.load( std::memory_order_relaxed ) & 0xFFFFU );
+		if ( view == kEptOptAnyView )
+			return INT_STATUS_NOT_SUPPORTED;
+	}
+
+	const uint64_t gfn = Address >> 12;
+	const uint32_t familyClass = static_cast<uint32_t>( Family );
+	const uint32_t requestedMode = static_cast<uint32_t>( Mode );
+	uint32_t       effectiveMode = requestedMode;
+
+	// Resolve per-family lifecycle policy to keep libbdvmi contract strictness consistent with runtime policy.
+	if ( familyClass != eptOptFamilyUnknown ) {
+		HvmiSettings::EptOptConfig cfg;
+		std::unordered_map<uint32_t, std::string> modeOverrides;
+		{
+			std::lock_guard<std::mutex> guard( pim->settings_.mutex_ );
+			cfg = pim->settings_.eptOpt_;
+		}
+		{
+			std::lock_guard<std::mutex> lock( pim->deferredVerifyPolicyMutex_ );
+			modeOverrides = pim->deferredVerifyFamilyModeOverrides_;
+		}
+
+		const HookLifecycleMode resolved = resolveHookLifecycleModeForFamily( cfg, modeOverrides, familyClass );
+		effectiveMode = hookLifecycleModeToWireValue( resolved );
+	}
+
+	const IntrocoreManager::HookLifecycleRegistrationKey key{
+		view, gfn, accessMask, familyClass, requestedMode,
+	};
+	{
+		std::lock_guard<std::mutex> lock( pim->hookLifecycleMutex_ );
+		const auto it = pim->hookLifecycleRegistrationModesByKey_.find( key );
+		if ( it != pim->hookLifecycleRegistrationModesByKey_.end() && it->second.refs > 0U ) {
+			// Keep mode stable while refs are active; apply policy mode changes once this key drains.
+			effectiveMode = it->second.effectiveMode;
+		}
+	}
+
+	if ( !pim->eventManager_.registerEptHookPage( view, gfn, accessMask, familyClass, effectiveMode ) )
+	{
+		return INT_STATUS_NOT_SUPPORTED;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock( pim->hookLifecycleMutex_ );
+		auto &entry = pim->hookLifecycleRegistrationModesByKey_[key];
+		if ( entry.refs == 0U ) {
+			entry.effectiveMode = effectiveMode;
+		}
+		++entry.refs;
+	}
+
+	// Feed a best-effort (view,gfn,access)->family hint table used by libbdvmi hot-page attribution.
+	// This is complementary to the EPT violation-based hints and helps when hooks are installed
+	// before the first violations (or when violations are suppressed due to OPEN windows).
+	if ( static_cast<uint32_t>( Family ) != eptOptFamilyUnknown ) {
+		HvmiSettings::EptOptConfig cfg;
+		{
+			std::lock_guard<std::mutex> guard( pim->settings_.mutex_ );
+			cfg = pim->settings_.eptOpt_;
+		}
+
+		const uint64_t ts = monotonicMsNow();
+		const uint64_t hintTtlMs = std::max<uint64_t>( 5000U, static_cast<uint64_t>( cfg.slidingWindowMs ) * 4U );
+		const size_t cap = std::max<size_t>( 16384U, static_cast<size_t>( cfg.maxPages ) * 8U );
+
+		std::lock_guard<std::mutex> lock( pim->deferredVerifyPolicyMutex_ );
+		pim->pruneDeferredVerifyFamilyHintsLocked( ts, hintTtlMs, cap );
+		pim->seedDeferredVerifyFamilyHintLocked(
+		    view, gfn, accessMask, static_cast<uint32_t>( Family ), ts );
+		pim->pruneDeferredVerifyFamilyHintsLocked( ts, hintTtlMs, cap );
+	}
+
+	return INT_STATUS_SUCCESS;
+}
+
+INTSTATUS IntrocoreManager::IntEptOptUnregisterHookPage( void *GuestHandle, DWORD EptIndex, QWORD Address,
+                                                         IG_EPT_ACCESS Access, DWORD Family, DWORD Mode )
+{
+	IntrocoreManager *pim = static_cast<IntrocoreManager *>( GuestHandle );
+	if ( !pim )
+		return INT_STATUS_UNSUCCESSFUL;
+
+	std::lock_guard<std::mutex> registrationLock( pim->hookLifecycleRegistrationMutex_ );
+
+	const uint32_t accessMask = static_cast<uint32_t>( Access ) & 0x7U;
+	if ( accessMask == 0U )
+		return INT_STATUS_INVALID_PARAMETER_4;
+
+	uint16_t view = static_cast<uint16_t>( EptIndex & 0xFFFFU );
+	if ( EptIndex == IG_CURRENT_EPT ) {
+		view = currentEptViolationViewTls();
+		if ( view == kEptOptAnyView )
+			view = static_cast<uint16_t>( pim->currentEptViolationView_.load( std::memory_order_relaxed ) & 0xFFFFU );
+		if ( view == kEptOptAnyView )
+			return INT_STATUS_NOT_SUPPORTED;
+	}
+
+	const uint64_t gfn = Address >> 12;
+	const uint32_t familyClass = static_cast<uint32_t>( Family );
+	const uint32_t requestedMode = static_cast<uint32_t>( Mode );
+	uint32_t       modeUsed = requestedMode;
+
+	const IntrocoreManager::HookLifecycleRegistrationKey key{ view, gfn, accessMask, familyClass, requestedMode };
+	{
+		std::lock_guard<std::mutex> lock( pim->hookLifecycleMutex_ );
+		const auto it = pim->hookLifecycleRegistrationModesByKey_.find( key );
+		if ( it != pim->hookLifecycleRegistrationModesByKey_.end() ) {
+			modeUsed = it->second.effectiveMode;
+		}
+	}
+
+	if ( !pim->eventManager_.unregisterEptHookPage( view, gfn, accessMask, familyClass, modeUsed ) )
+	{
+		if ( modeUsed == requestedMode ||
+		     !pim->eventManager_.unregisterEptHookPage( view, gfn, accessMask, familyClass, requestedMode ) )
+		{
+			return INT_STATUS_NOT_SUPPORTED;
+		}
+
+		modeUsed = requestedMode;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock( pim->hookLifecycleMutex_ );
+		const auto it = pim->hookLifecycleRegistrationModesByKey_.find( key );
+		if ( it != pim->hookLifecycleRegistrationModesByKey_.end() ) {
+			if ( it->second.effectiveMode != modeUsed || it->second.refs <= 1U ) {
+				pim->hookLifecycleRegistrationModesByKey_.erase( it );
+			} else {
+				--( it->second.refs );
+			}
+		}
+	}
 
 	return INT_STATUS_SUCCESS;
 }
@@ -2156,6 +3167,946 @@ void IntrocoreManager::submitIntrocoreCommand( const std::string &command )
 	(void)runIntroCommand( command );
 }
 
+void IntrocoreManager::syncEptOptRuntimeEnv()
+{
+	HvmiSettings::EptOptConfig cfg;
+	{
+		std::lock_guard<std::mutex> guard( settings_.mutex_ );
+		cfg = settings_.eptOpt_;
+	}
+
+	applyEptOptRuntimeEnv( cfg );
+}
+
+void IntrocoreManager::applyHookLifecyclePolicies()
+{
+	if ( !introEnabled_ || guestNotRunning_ || !guestOSDetected_ )
+		return;
+
+	// Current lifecycle controls are Linux rootkit specific.
+	if ( isGuestWindows() )
+		return;
+
+	HvmiSettings::EptOptConfig cfg;
+	{
+		std::lock_guard<std::mutex> guard( settings_.mutex_ );
+		cfg = settings_.eptOpt_;
+	}
+
+	std::unordered_map<uint32_t, std::string> modeOverrides;
+	std::unordered_map<uint32_t, std::string> lifecycleCommandOverrides;
+	{
+		std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+		modeOverrides = deferredVerifyFamilyModeOverrides_;
+		lifecycleCommandOverrides = deferredVerifyFamilyLifecycleCommandOverrides_;
+	}
+
+	static const uint32_t kKnownFamilies[] = {
+		eptOptFamilyInlineExec,
+		eptOptFamilyStaticWriteAnchors,
+		eptOptFamilyGenericWrite,
+		eptOptFamilyGenericRead,
+		eptOptFamilyInternalGuard,
+		eptOptFamilyProcessExecMonitor,
+		eptOptFamilyRuntimeWriteAnchors,
+	};
+
+	std::unordered_set<uint32_t> familiesToRecompute;
+	for ( uint32_t family : kKnownFamilies )
+		familiesToRecompute.insert( family );
+	for ( const auto &policy : cfg.deferredVerifyFamilies )
+		familiesToRecompute.insert( policy.id );
+	for ( const auto &it : modeOverrides )
+		familiesToRecompute.insert( it.first );
+	for ( const auto &it : lifecycleCommandOverrides )
+		familiesToRecompute.insert( it.first );
+	{
+		std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+		for ( const auto &itReg : hookLifecycleRegistrationModesByKey_ ) {
+			if ( itReg.second.refs == 0U )
+				continue;
+			familiesToRecompute.insert( itReg.first.family );
+		}
+	}
+
+	std::vector<uint32_t> families( familiesToRecompute.begin(), familiesToRecompute.end() );
+	std::sort( families.begin(), families.end() );
+
+	struct LifecycleApplyDecision {
+		uint32_t          family{ eptOptFamilyUnknown };
+		HookLifecycleMode mode{ HookLifecycleMode::DeferredVerify };
+		bool              oneShotTriggered{ false };
+	};
+	struct LifecycleResyncDecision {
+		IntrocoreManager::HookLifecycleRegistrationKey key{};
+		uint32_t                                       oldWireMode{ 0 };
+		uint32_t                                       newWireMode{ 0 };
+		uint32_t                                       refs{ 0 };
+	};
+	std::vector<LifecycleApplyDecision> decisions;
+	std::vector<LifecycleResyncDecision> resyncDecisions;
+	std::unordered_map<uint32_t, uint32_t> resolvedWireModeByFamily;
+	std::unordered_set<uint32_t> familiesWithWireModeChange;
+	decisions.reserve( families.size() );
+	resyncDecisions.reserve( 16 );
+
+	{
+		std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+
+		for ( uint32_t family : families ) {
+			const HookLifecycleMode resolved = resolveHookLifecycleModeForFamily( cfg, modeOverrides, family );
+			const uint32_t resolvedWireMode = hookLifecycleModeToWireValue( resolved );
+			uint32_t       previousWireMode = std::numeric_limits<uint32_t>::max();
+
+			const auto itPrevious = hookLifecycleEffectiveModeByFamily_.find( family );
+			if ( itPrevious != hookLifecycleEffectiveModeByFamily_.end() )
+				previousWireMode =
+				    hookLifecycleModeToWireValue( static_cast<HookLifecycleMode>( itPrevious->second ) );
+
+			hookLifecycleEffectiveModeByFamily_[family] = static_cast<uint8_t>( resolved );
+			resolvedWireModeByFamily[family] = resolvedWireMode;
+			if ( previousWireMode != resolvedWireMode )
+				familiesWithWireModeChange.insert( family );
+
+			bool explicitMode = false;
+			const auto *cfgPolicy = findDeferredVerifyFamilyPolicy( cfg, family );
+			if ( cfgPolicy != nullptr && !cfgPolicy->mode.empty() )
+				explicitMode = true;
+			if ( modeOverrides.find( family ) != modeOverrides.end() )
+				explicitMode = true;
+			if ( cfgPolicy != nullptr && !cfgPolicy->lifecycleCommand.empty() )
+				explicitMode = true;
+			if ( lifecycleCommandOverrides.find( family ) != lifecycleCommandOverrides.end() )
+				explicitMode = true;
+
+			if ( explicitMode )
+				hookLifecycleExplicitFamilies_.insert( family );
+			else
+				hookLifecycleExplicitFamilies_.erase( family );
+
+			if ( resolved != HookLifecycleMode::OneShot ) {
+				hookLifecycleOneShotTriggeredFamilies_.erase( family );
+
+				const std::string prefix = std::to_string( family ) + ":";
+				for ( auto itAnchor = hookLifecycleOneShotTriggeredAnchors_.begin();
+				      itAnchor != hookLifecycleOneShotTriggeredAnchors_.end(); ) {
+					if ( itAnchor->compare( 0, prefix.size(), prefix ) == 0 )
+						itAnchor = hookLifecycleOneShotTriggeredAnchors_.erase( itAnchor );
+					else
+						++itAnchor;
+				}
+			}
+			if ( explicitMode ) {
+				const bool oneShotTriggered =
+				    hookLifecycleOneShotTriggeredFamilies_.find( family ) !=
+				    hookLifecycleOneShotTriggeredFamilies_.end();
+				decisions.push_back( { family, resolved, oneShotTriggered } );
+			}
+		}
+
+		if ( !familiesWithWireModeChange.empty() ) {
+			for ( const auto &itReg : hookLifecycleRegistrationModesByKey_ ) {
+				const auto &key = itReg.first;
+				const auto &value = itReg.second;
+
+				if ( value.refs == 0U )
+					continue;
+
+				if ( familiesWithWireModeChange.find( key.family ) == familiesWithWireModeChange.end() )
+					continue;
+
+				const auto itWire = resolvedWireModeByFamily.find( key.family );
+				if ( itWire == resolvedWireModeByFamily.end() )
+					continue;
+
+				const uint32_t newWireMode = itWire->second;
+				if ( value.effectiveMode == newWireMode )
+					continue;
+
+				resyncDecisions.push_back( { key, value.effectiveMode, newWireMode, value.refs } );
+			}
+		}
+	}
+
+	if ( !resyncDecisions.empty() ) {
+		std::lock_guard<std::mutex> registrationLock( hookLifecycleRegistrationMutex_ );
+
+		for ( const auto &decision : resyncDecisions ) {
+			const uint16_t view = decision.key.view;
+			const uint64_t gfn = decision.key.gfn;
+			const uint32_t accessMask = decision.key.accessMask;
+			const uint32_t family = decision.key.family;
+			{
+				std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+				const auto it = hookLifecycleRegistrationModesByKey_.find( decision.key );
+				if ( it == hookLifecycleRegistrationModesByKey_.end() ||
+				     it->second.refs != decision.refs ||
+				     it->second.effectiveMode != decision.oldWireMode )
+				{
+					hookLifecycleResyncSkipped_.fetch_add( 1, std::memory_order_relaxed );
+					continue;
+				}
+			}
+
+			uint32_t unregisteredOld = 0U;
+			bool     success = true;
+			for ( ; unregisteredOld < decision.refs; ++unregisteredOld ) {
+				if ( !eventManager_.unregisterEptHookPage( view, gfn, accessMask, family, decision.oldWireMode ) ) {
+					success = false;
+					break;
+				}
+			}
+
+			if ( !success ) {
+				bool rollbackOk = true;
+				for ( uint32_t i = 0; i < unregisteredOld; ++i ) {
+					if ( !eventManager_.registerEptHookPage( view, gfn, accessMask, family, decision.oldWireMode ) )
+						rollbackOk = false;
+				}
+
+				hookLifecycleApplyErrors_.fetch_add( 1, std::memory_order_relaxed );
+				hookLifecycleResyncErrors_.fetch_add( 1, std::memory_order_relaxed );
+				bdvmi::logger << bdvmi::WARNING
+				              << "BDINT [ept-opt] lifecycle mode resync failed at unregister-old: family="
+				              << std::dec << family
+				              << " view=" << view
+				              << " gfn=" << std::hex << std::showbase << gfn
+				              << std::dec
+				              << " access=0x" << std::hex << std::showbase << accessMask << std::dec
+				              << " refs=" << decision.refs
+				              << " old_mode=" << decision.oldWireMode
+				              << " new_mode=" << decision.newWireMode
+				              << " rollback_ok=" << ( rollbackOk ? 1 : 0 )
+				              << std::flush;
+				continue;
+			}
+
+			uint32_t registeredNew = 0U;
+			for ( ; registeredNew < decision.refs; ++registeredNew ) {
+				if ( !eventManager_.registerEptHookPage( view, gfn, accessMask, family, decision.newWireMode ) ) {
+					success = false;
+					break;
+				}
+			}
+
+			if ( !success ) {
+				bool rollbackOk = true;
+				for ( uint32_t i = 0; i < registeredNew; ++i ) {
+					if ( !eventManager_.unregisterEptHookPage( view, gfn, accessMask, family, decision.newWireMode ) )
+						rollbackOk = false;
+				}
+				for ( uint32_t i = 0; i < decision.refs; ++i ) {
+					if ( !eventManager_.registerEptHookPage( view, gfn, accessMask, family, decision.oldWireMode ) )
+						rollbackOk = false;
+				}
+
+				hookLifecycleApplyErrors_.fetch_add( 1, std::memory_order_relaxed );
+				hookLifecycleResyncErrors_.fetch_add( 1, std::memory_order_relaxed );
+				bdvmi::logger << bdvmi::WARNING
+				              << "BDINT [ept-opt] lifecycle mode resync failed at register-new: family="
+				              << std::dec << family
+				              << " view=" << view
+				              << " gfn=" << std::hex << std::showbase << gfn
+				              << std::dec
+				              << " access=0x" << std::hex << std::showbase << accessMask << std::dec
+				              << " refs=" << decision.refs
+				              << " old_mode=" << decision.oldWireMode
+				              << " new_mode=" << decision.newWireMode
+				              << " rollback_ok=" << ( rollbackOk ? 1 : 0 )
+				              << std::flush;
+				continue;
+			}
+
+			{
+				std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+				const auto it = hookLifecycleRegistrationModesByKey_.find( decision.key );
+				if ( it != hookLifecycleRegistrationModesByKey_.end() && it->second.refs != 0U &&
+				     it->second.effectiveMode == decision.oldWireMode )
+					it->second.effectiveMode = decision.newWireMode;
+			}
+
+			hookLifecycleApplyActions_.fetch_add( 1, std::memory_order_relaxed );
+			hookLifecycleResyncActions_.fetch_add( 1, std::memory_order_relaxed );
+			bdvmi::logger << bdvmi::INFO
+			              << "BDINT [ept-opt] lifecycle mode resync: family=" << std::dec << family
+			              << " view=" << view
+			              << " gfn=" << std::hex << std::showbase << gfn
+			              << std::dec
+			              << " access=0x" << std::hex << std::showbase << accessMask << std::dec
+			              << " refs=" << decision.refs
+			              << " old_mode=" << decision.oldWireMode
+			              << " new_mode=" << decision.newWireMode
+			              << std::flush;
+		}
+	}
+
+	for ( const auto &decision : decisions ) {
+		const HookLifecycleCommands commands =
+		    resolveHookLifecycleCommandsForFamily( cfg, lifecycleCommandOverrides, decision.family );
+		const bool shouldEnable =
+		    ( decision.mode != HookLifecycleMode::PeriodicOnly ) &&
+		    ( decision.mode != HookLifecycleMode::OneShot || !decision.oneShotTriggered );
+
+		std::string commandTemplate = shouldEnable ? commands.enable : commands.disable;
+		std::string command = materializeLifecycleCommand( commandTemplate, std::string{} );
+		if ( command.empty() ) {
+			bdvmi::logger << bdvmi::DEBUG
+			              << "BDINT [ept-opt] lifecycle apply: no hard command for family="
+			              << std::dec << decision.family
+			              << " mode=" << hookLifecycleModeToString( decision.mode )
+			              << " one_shot_triggered=" << ( decision.oneShotTriggered ? 1 : 0 )
+			              << " (semantic policy still active)"
+			              << std::flush;
+			continue;
+		}
+
+		const INTSTATUS st = runIntroCommand( command );
+		if ( INT_SUCCESS( st ) )
+			hookLifecycleApplyActions_.fetch_add( 1, std::memory_order_relaxed );
+		else
+			hookLifecycleApplyErrors_.fetch_add( 1, std::memory_order_relaxed );
+
+		bdvmi::logger << bdvmi::INFO
+		              << "BDINT [ept-opt] lifecycle apply: family=" << std::dec << decision.family
+		              << " mode=" << hookLifecycleModeToString( decision.mode )
+		              << " one_shot_triggered=" << ( decision.oneShotTriggered ? 1 : 0 )
+		              << " cmd=\"" << command << "\""
+		              << " status=0x" << std::hex << std::showbase << st
+		              << std::dec << std::flush;
+	}
+}
+
+void IntrocoreManager::handleHookLifecycleTrigger( uint32_t familyClass, uint16_t view, uint64_t gfn,
+                                                   uint32_t accessClass, const std::string &anchorName )
+{
+	if ( familyClass == eptOptFamilyUnknown )
+		return;
+
+	HookLifecycleMode mode = defaultHookLifecycleModeForFamily( familyClass );
+	bool              firstOneShotTrigger = false;
+	bool              explicitMode = false;
+	std::string       normalizedAnchor;
+
+	{
+		std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+		const auto it = hookLifecycleEffectiveModeByFamily_.find( familyClass );
+		if ( it != hookLifecycleEffectiveModeByFamily_.end() ) {
+			mode = static_cast<HookLifecycleMode>( it->second );
+		}
+		explicitMode = hookLifecycleExplicitFamilies_.find( familyClass ) != hookLifecycleExplicitFamilies_.end();
+
+		if ( explicitMode && mode == HookLifecycleMode::OneShot ) {
+			hookLifecycleOneShotTriggers_.fetch_add( 1, std::memory_order_relaxed );
+			if ( ( familyClass == eptOptFamilyStaticWriteAnchors ||
+			       familyClass == eptOptFamilyRuntimeWriteAnchors ) &&
+			     isSafeDebuggerToken( anchorName ) ) {
+				normalizedAnchor = anchorName;
+				const std::string key = std::to_string( familyClass ) + ":" + normalizedAnchor;
+				firstOneShotTrigger = hookLifecycleOneShotTriggeredAnchors_.insert( key ).second;
+			} else {
+				firstOneShotTrigger = hookLifecycleOneShotTriggeredFamilies_.insert( familyClass ).second;
+			}
+		}
+	}
+
+	if ( !explicitMode )
+		return;
+
+	if ( mode == HookLifecycleMode::PeriodicOnly ) {
+		hookLifecyclePeriodicSuppressed_.fetch_add( 1, std::memory_order_relaxed );
+		return;
+	}
+
+	if ( mode == HookLifecycleMode::Strict ) {
+		hookLifecycleStrictSuppressed_.fetch_add( 1, std::memory_order_relaxed );
+		return;
+	}
+
+	if ( mode != HookLifecycleMode::OneShot || !firstOneShotTrigger )
+		return;
+
+	if ( isGuestWindows() )
+		return;
+
+	HvmiSettings::EptOptConfig cfg;
+	std::unordered_map<uint32_t, std::string> lifecycleCommandOverrides;
+	{
+		std::lock_guard<std::mutex> guard( settings_.mutex_ );
+		cfg = settings_.eptOpt_;
+	}
+	{
+		std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+		lifecycleCommandOverrides = deferredVerifyFamilyLifecycleCommandOverrides_;
+	}
+
+	const HookLifecycleCommands commands =
+	    resolveHookLifecycleCommandsForFamily( cfg, lifecycleCommandOverrides, familyClass );
+
+	std::string commandTemplate;
+	if ( !normalizedAnchor.empty() && !commands.disableAnchor.empty() )
+		commandTemplate = commands.disableAnchor;
+	else
+		commandTemplate = commands.disable;
+
+	const bool anchorScopedDisable = !normalizedAnchor.empty() && commandTemplateUsesAnchor( commandTemplate );
+
+	std::string command = materializeLifecycleCommand( commandTemplate, normalizedAnchor );
+	if ( command.empty() && !normalizedAnchor.empty() )
+		command = materializeLifecycleCommand( commands.disable, normalizedAnchor );
+	if ( command.empty() ) {
+		bdvmi::logger << bdvmi::DEBUG
+		              << "BDINT [ept-opt] one-shot trigger: no hard disable command for family="
+		              << std::dec << familyClass
+		              << " anchor=\"" << ( normalizedAnchor.empty() ? "-" : normalizedAnchor ) << "\""
+		              << " (semantic one-shot still active)"
+		              << std::flush;
+		return;
+	}
+
+	INTSTATUS st = runIntroCommand( command );
+	if ( INT_SUCCESS( st ) && !anchorScopedDisable ) {
+		std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+		hookLifecycleOneShotTriggeredFamilies_.insert( familyClass );
+	}
+
+	if ( !INT_SUCCESS( st ) &&
+	     ( familyClass == eptOptFamilyStaticWriteAnchors ||
+	       familyClass == eptOptFamilyRuntimeWriteAnchors ) &&
+	     !normalizedAnchor.empty() ) {
+		std::string fallbackCommand = materializeLifecycleCommand( commands.disable, std::string{} );
+		if ( fallbackCommand.empty() )
+			fallbackCommand = "!rk_bl_disable";
+
+		const INTSTATUS fallbackStatus = runIntroCommand( fallbackCommand );
+		if ( INT_SUCCESS( fallbackStatus ) ) {
+			command = fallbackCommand;
+			st = fallbackStatus;
+			{
+				std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+				hookLifecycleOneShotTriggeredFamilies_.insert( familyClass );
+			}
+		}
+	}
+
+	if ( INT_SUCCESS( st ) ) {
+		hookLifecycleOneShotActions_.fetch_add( 1, std::memory_order_relaxed );
+	} else {
+		hookLifecycleApplyErrors_.fetch_add( 1, std::memory_order_relaxed );
+	}
+
+	bdvmi::logger << bdvmi::INFO
+	              << "BDINT [ept-opt] one-shot trigger: family=" << std::dec << familyClass
+	              << " view=" << std::dec << view
+	              << " gfn=" << std::hex << std::showbase << gfn
+	              << " access=0x" << std::hex << std::showbase << accessClass
+	              << " anchor=\"" << ( normalizedAnchor.empty() ? "-" : normalizedAnchor ) << "\""
+	              << " cmd=\"" << command << "\""
+	              << " status=0x" << std::hex << std::showbase << st
+	              << std::dec << std::flush;
+
+	// Keep semantic compensation for the same page after one-shot disable.
+	if ( gfn != 0 ) {
+		const uint32_t reason = ( accessClass & kEptOptReasonAccessMask ) |
+		                        ( ( familyClass & 0xFFU ) << kEptOptReasonFamilyShift );
+		deferredVerify( view, gfn, reason, bdvmi::DeferredVerifyContext{} );
+	}
+}
+
+void IntrocoreManager::pruneDeferredVerifyFamilyHintsLocked( uint64_t nowMs, uint64_t ttlMs, size_t cap )
+{
+	if ( deferredVerifyFamilyHintsByGfn_.empty() )
+		return;
+
+	const bool needGcByTime = nowMs >= deferredVerifyFamilyHintsNextGcMs_;
+	const bool needGcBySize = deferredVerifyFamilyHintsByGfn_.size() > cap;
+	if ( !needGcByTime && !needGcBySize )
+		return;
+
+	uint64_t removedExpired = 0;
+	for ( auto it = deferredVerifyFamilyHintsByGfn_.begin(); it != deferredVerifyFamilyHintsByGfn_.end(); ) {
+		const uint64_t seenMs = it->second.second;
+		if ( nowMs < seenMs || nowMs - seenMs > ttlMs ) {
+			++removedExpired;
+			it = deferredVerifyFamilyHintsByGfn_.erase( it );
+		} else
+			++it;
+	}
+	if ( removedExpired != 0 )
+		deferredVerifyHintPrunedExpired_.fetch_add( removedExpired, std::memory_order_relaxed );
+
+	uint64_t removedCapacity = 0;
+	if ( deferredVerifyFamilyHintsByGfn_.size() > cap ) {
+		std::vector<std::pair<uint64_t, uint64_t>> byAge;
+		byAge.reserve( deferredVerifyFamilyHintsByGfn_.size() );
+		for ( const auto &it : deferredVerifyFamilyHintsByGfn_ )
+			byAge.emplace_back( it.first, it.second.second );
+
+		std::sort( byAge.begin(), byAge.end(),
+		           []( const auto &a, const auto &b ) { return a.second < b.second; } );
+
+		const size_t drop = byAge.size() - cap;
+		for ( size_t i = 0; i < drop; ++i ) {
+			deferredVerifyFamilyHintsByGfn_.erase( byAge[i].first );
+			++removedCapacity;
+		}
+	}
+	if ( removedCapacity != 0 )
+		deferredVerifyHintPrunedCapacity_.fetch_add( removedCapacity, std::memory_order_relaxed );
+
+	deferredVerifyFamilyHintsNextGcMs_ = nowMs + 1000;
+}
+
+void IntrocoreManager::seedDeferredVerifyFamilyHintLocked( uint16_t view, uint64_t gfn, uint32_t accessMask,
+                                                           uint32_t family, uint64_t ts )
+{
+	if ( family == eptOptFamilyUnknown )
+		return;
+
+	deferredVerifyFamilyHintsByGfn_[deferredVerifyFamilyHintKey( view, gfn, accessMask )] =
+	    std::make_pair( family, ts );
+	deferredVerifyFamilyHintsByGfn_[deferredVerifyFamilyHintKey( view, gfn, 0 )] =
+	    std::make_pair( family, ts );
+	deferredVerifyFamilyHintsByGfn_[deferredVerifyFamilyHintKey( kEptOptAnyView, gfn, accessMask )] =
+	    std::make_pair( family, ts );
+	deferredVerifyFamilyHintsByGfn_[deferredVerifyFamilyHintKey( kEptOptAnyView, gfn, 0 )] =
+	    std::make_pair( family, ts );
+}
+
+bool IntrocoreManager::lookupDeferredVerifyFamilyFromActiveRegistrations( uint16_t view, uint64_t gfn,
+                                                                          uint32_t accessClass,
+                                                                          uint32_t &family )
+{
+	family = eptOptFamilyUnknown;
+
+	const uint32_t maskedAccess = accessClass & kEptOptReasonAccessMask;
+	bool           found = false;
+	bool           bestExactView = false;
+	bool           bestExactAccess = false;
+	uint32_t       bestWirePriority = std::numeric_limits<uint32_t>::max();
+	uint32_t       bestFamily = std::numeric_limits<uint32_t>::max();
+
+	std::lock_guard<std::mutex> registrationLock( hookLifecycleRegistrationMutex_ );
+	std::lock_guard<std::mutex> lifecycleLock( hookLifecycleMutex_ );
+
+	for ( const auto &itReg : hookLifecycleRegistrationModesByKey_ ) {
+		const auto &key = itReg.first;
+		const auto &value = itReg.second;
+
+		if ( value.refs == 0U || key.family == eptOptFamilyUnknown || key.gfn != gfn )
+			continue;
+		if ( key.view != view && key.view != kEptOptAnyView )
+			continue;
+		if ( maskedAccess != 0U && ( key.accessMask & maskedAccess ) != maskedAccess )
+			continue;
+
+		const bool exactView = key.view == view;
+		const bool exactAccess = maskedAccess != 0U && key.accessMask == maskedAccess;
+		const uint32_t wirePriority = hookLifecycleWireModePriority( value.effectiveMode );
+
+		if ( found ) {
+			if ( exactView != bestExactView ) {
+				if ( !exactView )
+					continue;
+			} else if ( exactAccess != bestExactAccess ) {
+				if ( !exactAccess )
+					continue;
+			} else if ( wirePriority != bestWirePriority ) {
+				if ( wirePriority > bestWirePriority )
+					continue;
+			} else if ( key.family >= bestFamily ) {
+				continue;
+			}
+		}
+
+		found = true;
+		bestExactView = exactView;
+		bestExactAccess = exactAccess;
+		bestWirePriority = wirePriority;
+		bestFamily = key.family;
+		family = key.family;
+	}
+
+	return found;
+}
+
+bool IntrocoreManager::rebuildDeferredVerifyFamilyHintsFromRegistrations( bool clearExisting )
+{
+	struct HintEntry
+	{
+		uint32_t family{ eptOptFamilyUnknown };
+		uint32_t wireMode{ std::numeric_limits<uint32_t>::max() };
+	};
+
+	std::unordered_map<uint64_t, HintEntry> selectedHints;
+
+	{
+		std::lock_guard<std::mutex> registrationLock( hookLifecycleRegistrationMutex_ );
+		std::lock_guard<std::mutex> lifecycleLock( hookLifecycleMutex_ );
+
+		for ( const auto &itReg : hookLifecycleRegistrationModesByKey_ ) {
+			const auto &key = itReg.first;
+			const auto &value = itReg.second;
+
+			if ( value.refs == 0U || key.family == eptOptFamilyUnknown )
+				continue;
+
+			const auto considerHint = [&]( uint64_t hintKey ) {
+				const auto itExisting = selectedHints.find( hintKey );
+				const uint32_t wirePriority = hookLifecycleWireModePriority( value.effectiveMode );
+				if ( itExisting != selectedHints.end() ) {
+					const uint32_t existingPriority = hookLifecycleWireModePriority( itExisting->second.wireMode );
+					if ( wirePriority > existingPriority )
+						return;
+					if ( wirePriority == existingPriority && key.family >= itExisting->second.family )
+						return;
+				}
+
+				selectedHints[hintKey] = { key.family, value.effectiveMode };
+			};
+
+			considerHint( deferredVerifyFamilyHintKey( key.view, key.gfn, key.accessMask ) );
+			considerHint( deferredVerifyFamilyHintKey( key.view, key.gfn, 0 ) );
+			considerHint( deferredVerifyFamilyHintKey( kEptOptAnyView, key.gfn, key.accessMask ) );
+			considerHint( deferredVerifyFamilyHintKey( kEptOptAnyView, key.gfn, 0 ) );
+		}
+	}
+
+	HvmiSettings::EptOptConfig cfg;
+	{
+		std::lock_guard<std::mutex> guard( settings_.mutex_ );
+		cfg = settings_.eptOpt_;
+	}
+
+	const uint64_t now = monotonicMsNow();
+	const uint64_t hintTtlMs = std::max<uint64_t>( 5000U, static_cast<uint64_t>( cfg.slidingWindowMs ) * 4U );
+	const size_t   hintCap = std::max<size_t>( 16384U, static_cast<size_t>( cfg.maxPages ) * 8U );
+
+	std::lock_guard<std::mutex> policyLock( deferredVerifyPolicyMutex_ );
+
+	if ( clearExisting ) {
+		deferredVerifyFamilyHintsByGfn_.clear();
+		deferredVerifyFamilyHintsNextGcMs_ = 0;
+	}
+
+	pruneDeferredVerifyFamilyHintsLocked( now, hintTtlMs, hintCap );
+
+	for ( const auto &itHint : selectedHints ) {
+		deferredVerifyFamilyHintsByGfn_[itHint.first] = std::make_pair( itHint.second.family, now );
+	}
+
+	pruneDeferredVerifyFamilyHintsLocked( now, hintTtlMs, hintCap );
+
+	return !selectedHints.empty();
+}
+
+bool IntrocoreManager::queryDeferredVerifyFamilyHint( uint16_t view, uint64_t gfn, uint32_t accessClass,
+                                                      uint32_t &family )
+{
+	family = eptOptFamilyUnknown;
+	deferredVerifyHintLookups_.fetch_add( 1, std::memory_order_relaxed );
+
+	HvmiSettings::EptOptConfig cfg;
+	{
+		std::lock_guard<std::mutex> guard( settings_.mutex_ );
+		cfg = settings_.eptOpt_;
+	}
+
+	const uint64_t now = monotonicMsNow();
+	const uint64_t hintTtlMs = std::max<uint64_t>( 5000U, static_cast<uint64_t>( cfg.slidingWindowMs ) * 4U );
+	const size_t   hintCap = std::max<size_t>( 16384U, static_cast<size_t>( cfg.maxPages ) * 8U );
+	const uint32_t maskedAccess = accessClass & kEptOptReasonAccessMask;
+
+	{
+		std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+		pruneDeferredVerifyFamilyHintsLocked( now, hintTtlMs, hintCap );
+
+		auto itHint = deferredVerifyFamilyHintsByGfn_.find( deferredVerifyFamilyHintKey( view, gfn, maskedAccess ) );
+
+		if ( itHint == deferredVerifyFamilyHintsByGfn_.end() && maskedAccess != 0U )
+			itHint = deferredVerifyFamilyHintsByGfn_.find( deferredVerifyFamilyHintKey( view, gfn, 0 ) );
+
+		if ( itHint == deferredVerifyFamilyHintsByGfn_.end() )
+			itHint = deferredVerifyFamilyHintsByGfn_.find( deferredVerifyFamilyHintKey( kEptOptAnyView, gfn, maskedAccess ) );
+
+		if ( itHint == deferredVerifyFamilyHintsByGfn_.end() && maskedAccess != 0U )
+			itHint = deferredVerifyFamilyHintsByGfn_.find( deferredVerifyFamilyHintKey( kEptOptAnyView, gfn, 0 ) );
+
+		if ( itHint != deferredVerifyFamilyHintsByGfn_.end() ) {
+			const uint64_t hintSeen = itHint->second.second;
+			if ( now >= hintSeen && now - hintSeen <= hintTtlMs ) {
+				family = itHint->second.first;
+
+				// Promote any-view hints to view-specific entries for faster and more stable follow-up lookups.
+				if ( family != eptOptFamilyUnknown && view != kEptOptAnyView ) {
+					deferredVerifyFamilyHintsByGfn_[deferredVerifyFamilyHintKey( view, gfn, maskedAccess )] =
+					    std::make_pair( family, hintSeen );
+					if ( maskedAccess != 0U ) {
+						deferredVerifyFamilyHintsByGfn_[deferredVerifyFamilyHintKey( view, gfn, 0 )] =
+						    std::make_pair( family, hintSeen );
+					}
+					deferredVerifyHintPromotions_.fetch_add( 1, std::memory_order_relaxed );
+					pruneDeferredVerifyFamilyHintsLocked( now, hintTtlMs, hintCap );
+				}
+
+				if ( family != eptOptFamilyUnknown ) {
+					deferredVerifyHintHits_.fetch_add( 1, std::memory_order_relaxed );
+					return true;
+				}
+			} else {
+				deferredVerifyFamilyHintsByGfn_.erase( itHint );
+				deferredVerifyHintPrunedExpired_.fetch_add( 1, std::memory_order_relaxed );
+			}
+		}
+	}
+
+	uint32_t activeFamily = eptOptFamilyUnknown;
+	if ( lookupDeferredVerifyFamilyFromActiveRegistrations( view, gfn, maskedAccess, activeFamily ) ) {
+		const uint64_t refreshTs = monotonicMsNow();
+		{
+			std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+			pruneDeferredVerifyFamilyHintsLocked( refreshTs, hintTtlMs, hintCap );
+			seedDeferredVerifyFamilyHintLocked( view, gfn, maskedAccess, activeFamily, refreshTs );
+			pruneDeferredVerifyFamilyHintsLocked( refreshTs, hintTtlMs, hintCap );
+		}
+
+		family = activeFamily;
+		deferredVerifyHintHits_.fetch_add( 1, std::memory_order_relaxed );
+		return true;
+	}
+
+	deferredVerifyHintMisses_.fetch_add( 1, std::memory_order_relaxed );
+	return false;
+}
+
+void IntrocoreManager::deferredVerify( uint16_t view, uint64_t gfn, uint32_t reason,
+                                       const bdvmi::DeferredVerifyContext &context )
+{
+	if ( !introEnabled_ || guestNotRunning_ || !guestOSDetected_ )
+		return;
+
+	HvmiSettings::EptOptConfig cfg;
+	{
+		std::lock_guard<std::mutex> guard( settings_.mutex_ );
+		cfg = settings_.eptOpt_;
+	}
+
+	if ( !cfg.deferredVerifyEnable )
+		return;
+
+	const uint64_t now = monotonicMsNow();
+	const uint32_t accessClass = reason & kEptOptReasonAccessMask;
+	uint32_t       familyClass = deferredVerifyReasonFamily( reason );
+	const uint32_t sourceClass = deferredVerifyReasonSource( reason );
+	const DeferredVerifyModeSelection modeSelection = deferredVerifyModeFromConfig( cfg, sourceClass );
+	DeferredVerifyMode                mode = modeSelection.mode;
+	HookLifecycleMode lifecycleMode = defaultHookLifecycleModeForFamily( familyClass );
+	std::string       familyCommandOverride;
+	std::string       familyCvCommandOverride;
+	uint32_t          effectiveReason = reason;
+
+	if ( ( familyClass == eptOptFamilyUnknown ) || ( familyClass == eptOptFamilyGenericWrite ) ||
+	     ( familyClass == eptOptFamilyGenericRead ) ) {
+		uint32_t hintedFamily = eptOptFamilyUnknown;
+		if ( queryDeferredVerifyFamilyHint( view, gfn, accessClass, hintedFamily ) )
+			familyClass = hintedFamily;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+
+		lifecycleMode = resolveHookLifecycleModeForFamily( cfg, deferredVerifyFamilyModeOverrides_, familyClass );
+
+		effectiveReason = ( reason & ~kEptOptReasonFamilyMask ) |
+		                  ( ( familyClass & 0xFFU ) << kEptOptReasonFamilyShift );
+
+		const bool familyModeCanOverrideSource =
+		    !modeSelection.explicitSourceOverride || lifecycleMode == HookLifecycleMode::Strict;
+
+		const auto *cfgFamilyPolicy = findDeferredVerifyFamilyPolicy( cfg, familyClass );
+		if ( cfgFamilyPolicy ) {
+			if ( familyModeCanOverrideSource && !cfgFamilyPolicy->mode.empty() ) {
+				DeferredVerifyMode parsed = DeferredVerifyMode::Deferred;
+				if ( parseDeferredVerifyModeWord( cfgFamilyPolicy->mode, parsed ) )
+					mode = parsed;
+			}
+
+			if ( !cfgFamilyPolicy->command.empty() )
+				familyCommandOverride = cfgFamilyPolicy->command;
+
+			if ( !cfgFamilyPolicy->crossViewCommand.empty() )
+				familyCvCommandOverride = cfgFamilyPolicy->crossViewCommand;
+		}
+
+		const auto itMode = deferredVerifyFamilyModeOverrides_.find( familyClass );
+		if ( familyModeCanOverrideSource && itMode != deferredVerifyFamilyModeOverrides_.end() ) {
+			DeferredVerifyMode parsed = DeferredVerifyMode::Deferred;
+			if ( parseDeferredVerifyModeWord( itMode->second, parsed ) )
+				mode = parsed;
+		}
+
+		const auto itCmd = deferredVerifyFamilyCommandOverrides_.find( familyClass );
+		if ( itCmd != deferredVerifyFamilyCommandOverrides_.end() )
+			familyCommandOverride = itCmd->second;
+
+		const auto itCvCmd = deferredVerifyFamilyCrossViewCommandOverrides_.find( familyClass );
+		if ( itCvCmd != deferredVerifyFamilyCrossViewCommandOverrides_.end() )
+			familyCvCommandOverride = itCvCmd->second;
+	}
+	bool           allowedByAccess = ( accessClass == 0 );
+
+	if ( ( accessClass & 0x1U ) != 0U && cfg.deferredVerifyOnRead )
+		allowedByAccess = true;
+	if ( ( accessClass & 0x2U ) != 0U && cfg.deferredVerifyOnWrite )
+		allowedByAccess = true;
+	if ( ( accessClass & 0x4U ) != 0U && cfg.deferredVerifyOnExec )
+		allowedByAccess = true;
+
+	if ( mode != DeferredVerifyMode::Force && !allowedByAccess ) {
+		deferredVerifyFiltered_.fetch_add( 1, std::memory_order_relaxed );
+		return;
+	}
+
+	if ( mode == DeferredVerifyMode::Off ) {
+		deferredVerifyFiltered_.fetch_add( 1, std::memory_order_relaxed );
+		return;
+	}
+
+	if ( lifecycleMode == HookLifecycleMode::PeriodicOnly ) {
+		deferredVerifyFiltered_.fetch_add( 1, std::memory_order_relaxed );
+		hookLifecyclePeriodicSuppressed_.fetch_add( 1, std::memory_order_relaxed );
+		return;
+	}
+
+	if ( lifecycleMode == HookLifecycleMode::Strict ) {
+		deferredVerifyFiltered_.fetch_add( 1, std::memory_order_relaxed );
+		hookLifecycleStrictSuppressed_.fetch_add( 1, std::memory_order_relaxed );
+		return;
+	}
+
+	const uint64_t minIntervalMs = cfg.deferredVerifyMinIntervalMs;
+	if ( mode != DeferredVerifyMode::Force && 0 != minIntervalMs ) {
+		const uint64_t key = deferredVerifyPageKey( view, gfn, effectiveReason );
+		bool           suppressed = false;
+
+		{
+			std::lock_guard<std::mutex> lock( deferredVerifyRateMutex_ );
+
+			const auto it = deferredVerifyLastRunByPage_.find( key );
+			if ( it != deferredVerifyLastRunByPage_.end() &&
+			     now >= it->second &&
+			     now - it->second < minIntervalMs ) {
+				suppressed = true;
+			} else {
+				deferredVerifyLastRunByPage_[key] = now;
+			}
+
+			// Keep the rate map bounded; fallback to rebuild-on-demand if it grows unexpectedly.
+			const size_t cap = std::max<size_t>( 16384U, static_cast<size_t>( cfg.maxPages ) * 4U );
+			if ( deferredVerifyLastRunByPage_.size() > cap )
+				deferredVerifyLastRunByPage_.clear();
+		}
+
+		if ( suppressed ) {
+			deferredVerifySuppressed_.fetch_add( 1, std::memory_order_relaxed );
+			return;
+		}
+	}
+
+	deferredVerifyLastRunMs_.store( now, std::memory_order_relaxed );
+
+	std::string primaryCommand = familyCommandOverride.empty()
+	                                 ? selectSourceScopedCommand(
+	                                       sourceClass, cfg.deferredVerifyCommandUnknown,
+	                                       cfg.deferredVerifyCommandHotRead, cfg.deferredVerifyCommandHotWrite,
+	                                       cfg.deferredVerifyCommandHotExec, std::string{} )
+	                                 : familyCommandOverride;
+
+	// If source-tag routing did not yield a command, fallback to access-specific or global command.
+	if ( primaryCommand.empty() && ( accessClass & 0x4U ) != 0U && !cfg.deferredVerifyCommandExec.empty() )
+		primaryCommand = cfg.deferredVerifyCommandExec;
+	else if ( primaryCommand.empty() && ( accessClass & 0x2U ) != 0U && !cfg.deferredVerifyCommandWrite.empty() )
+		primaryCommand = cfg.deferredVerifyCommandWrite;
+	else if ( primaryCommand.empty() && ( accessClass & 0x1U ) != 0U && !cfg.deferredVerifyCommandRead.empty() )
+		primaryCommand = cfg.deferredVerifyCommandRead;
+	else if ( primaryCommand.empty() )
+		primaryCommand = cfg.deferredVerifyCommand;
+
+	if ( primaryCommand.empty() )
+		primaryCommand = "!rk_bl_check";
+
+	// Linux rootkit verification commands are not meaningful on Windows guests.
+	if ( isGuestWindows() && 0 == primaryCommand.find( "!rk_", 0 ) )
+		return;
+
+	const bdvmi::DeferredVerifySample *representativeSample = nullptr;
+	if ( context.last.valid )
+		representativeSample = &context.last;
+	else if ( context.first.valid )
+		representativeSample = &context.first;
+
+	std::string primaryCommandWithContext = primaryCommand;
+	if ( representativeSample && primaryCommand == "!rk_bl_check" ) {
+		std::ostringstream cmd;
+		cmd << "!rk_bl_check_ctx " << std::dec << representativeSample->vcpu << " "
+		    << std::hex << std::showbase << representativeSample->rip << " "
+		    << std::hex << std::showbase << representativeSample->cr3;
+		primaryCommandWithContext = cmd.str();
+	}
+
+	bdvmi::logger << bdvmi::DEBUG << "BDINT [ept-opt] deferred_verify dispatch"
+	              << " view=" << std::dec << view << " gfn=" << std::hex << std::showbase << gfn
+	              << " reason=" << std::hex << std::showbase << reason
+	              << " effective_reason=" << std::hex << std::showbase << effectiveReason
+	              << " access_class=" << std::hex << std::showbase << accessClass
+	              << " family_class=" << std::hex << std::showbase << familyClass
+	              << " source_class=" << deferredVerifyReasonSourceToString( sourceClass )
+	              << " mode=" << deferredVerifyModeToString( mode )
+	              << " lifecycle_mode=" << hookLifecycleModeToString( lifecycleMode )
+	              << " ctx_samples=" << std::dec << context.samples;
+
+	if ( context.first.valid )
+		bdvmi::logger << " first_rip=" << std::hex << std::showbase << context.first.rip
+		              << " first_cr3=" << std::hex << std::showbase << context.first.cr3
+		              << " first_gva=" << std::hex << std::showbase << context.first.gva
+		              << " first_cpu=" << std::dec << context.first.vcpu;
+
+	if ( context.last.valid )
+		bdvmi::logger << " last_rip=" << std::hex << std::showbase << context.last.rip
+		              << " last_cr3=" << std::hex << std::showbase << context.last.cr3
+		              << " last_gva=" << std::hex << std::showbase << context.last.gva
+		              << " last_cpu=" << std::dec << context.last.vcpu;
+
+	bdvmi::logger << " cmd=\"" << primaryCommandWithContext << "\"" << std::dec << std::flush;
+
+	const INTSTATUS st = runIntroCommand( primaryCommandWithContext );
+	if ( INT_SUCCESS( st ) )
+		deferredVerifyIssued_.fetch_add( 1, std::memory_order_relaxed );
+
+	bool runCrossView = ( mode == DeferredVerifyMode::Force ) || cfg.deferredVerifyRunCrossView ||
+	                    ( ( accessClass & 0x1U ) != 0U && cfg.deferredVerifyCrossViewOnRead ) ||
+	                    ( ( accessClass & 0x2U ) != 0U && cfg.deferredVerifyCrossViewOnWrite ) ||
+	                    ( ( accessClass & 0x4U ) != 0U && cfg.deferredVerifyCrossViewOnExec );
+
+	if ( !runCrossView )
+		return;
+
+	std::string cvCommand = familyCvCommandOverride.empty()
+	                            ? selectSourceScopedCommand(
+	                                  sourceClass, cfg.deferredVerifyCrossViewCommandUnknown,
+	                                  cfg.deferredVerifyCrossViewCommandHotRead,
+	                                  cfg.deferredVerifyCrossViewCommandHotWrite,
+	                                  cfg.deferredVerifyCrossViewCommandHotExec,
+	                                  cfg.deferredVerifyCrossViewCommand )
+	                            : familyCvCommandOverride;
+	if ( cvCommand.empty() )
+		cvCommand = "!rk_cv_run";
+
+	if ( isGuestWindows() && 0 == cvCommand.find( "!rk_", 0 ) )
+		return;
+
+	(void)runIntroCommand( cvCommand );
+}
+
 void IntrocoreManager::BugCheck()
 {
 #ifdef _DEBUG
@@ -2275,6 +4226,37 @@ INTSTATUS IntrocoreManager::IntIntroEventNotify( void *GuestHandle, DWORD EventC
 			std::string returnName     = utf16ToUtf8( Info->Originator.ReturnModule.Name );
 
 			pim->processVerdict( Info, action, actionTaken );
+
+			// Feed a best-effort (view,gfn,access)->family hint table used by deferred-verify routing when
+			// libbdvmi doesn't provide a concrete family id yet.
+			{
+				const uint64_t gfn = Info->PhysicalPage >> 12;
+				const uint32_t fam = classifyEptViolationFamily( *Info );
+				const uint32_t accessClass = static_cast<uint32_t>( Info->Violation ) & kEptOptReasonAccessMask;
+					uint16_t view = currentEptViolationViewTls();
+					if ( view == kEptOptAnyView )
+						view = static_cast<uint16_t>(
+						    pim->currentEptViolationView_.load( std::memory_order_relaxed ) & 0xFFFFU );
+				const uint64_t ts = monotonicMsNow();
+				const uint64_t hintTtlMs = std::max<uint64_t>(
+				    5000U, static_cast<uint64_t>( localSettings.eptOpt_.slidingWindowMs ) * 4U );
+				const size_t cap = std::max<size_t>(
+				    16384U, static_cast<size_t>( localSettings.eptOpt_.maxPages ) * 8U );
+
+				std::lock_guard<std::mutex> lock( pim->deferredVerifyPolicyMutex_ );
+				pim->pruneDeferredVerifyFamilyHintsLocked( ts, hintTtlMs, cap );
+				pim->seedDeferredVerifyFamilyHintLocked( view, gfn, accessClass, fam, ts );
+				pim->pruneDeferredVerifyFamilyHintsLocked( ts, hintTtlMs, cap );
+			}
+
+			const uint64_t triggerGfn = Info->PhysicalPage >> 12;
+			const uint32_t triggerFamily = classifyEptViolationFamily( *Info );
+			const uint32_t triggerAccess = static_cast<uint32_t>( Info->Violation ) & kEptOptReasonAccessMask;
+				uint16_t triggerView = currentEptViolationViewTls();
+				if ( triggerView == kEptOptAnyView )
+					triggerView = static_cast<uint16_t>(
+					    pim->currentEptViolationView_.load( std::memory_order_relaxed ) & 0xFFFFU );
+				pim->handleHookLifecycleTrigger( triggerFamily, triggerView, triggerGfn, triggerAccess );
 
 			INTRO_PROCESS *process =
 			    ( ( Info->Header.Flags & ALERT_FLAG_NOT_RING0 ) ? &Info->Header.CurrentProcess : nullptr );
@@ -3274,6 +5256,7 @@ INTSTATUS IntrocoreManager::NotifyIntrospectionDetectedOs( void *GuestHandle, PG
 	// GuestInfo->StartupTime is not yet available here.
 
 	pim->postEventAction_ = POST_EVENT_ACTION_SET_PROTECTED_PROCESSES;
+	pim->applyHookLifecyclePolicies();
 
 	return INT_STATUS_SUCCESS;
 }
@@ -3466,9 +5449,13 @@ bool IntrocoreManager::startTimer()
 
 void IntrocoreManager::notifySessionOver( bdvmi::GuestState guestState )
 {
-	guestNotRunning_ = ( guestState == bdvmi::POST_SHUTDOWN );
+	// For both shutdown-in-progress and post-shutdown states, the guest is no longer in a reliable
+	// state for cleanup operations that require querying registers or injecting agents. Treat any
+	// non-running state as "guest not running" to avoid triggering Introcore bugchecks during
+	// teardown (common on Xen domain crash/destroy paths).
+	guestNotRunning_ = ( guestState != bdvmi::RUNNING );
 
-	if ( guestState == bdvmi::RUNNING )
+	if ( !guestNotRunning_ )
 		return;
 
 	IG_GUEST_POWER_STATE powerState = intGuestPowerStateShutDown;
@@ -3776,6 +5763,10 @@ void IntrocoreManager::processRootkitEvent( const PEVENT_ROOTKIT_VIOLATION info,
 	if ( !info )
 		return;
 
+	const uint32_t fam = classifyRootkitViolationFamily( *info );
+	if ( fam != eptOptFamilyUnknown )
+		handleHookLifecycleTrigger( fam, kEptOptAnyView, 0, 0, info->RuleName );
+
 	RootkitAnalyzer::analyze( *info, eventUUID );
 }
 
@@ -3966,8 +5957,10 @@ void IntrocoreManager::debugCommandsCallback()
 	struct pollfd fd           = {};
 	constexpr int timeoutMsecs = 500;
 
-	fd.fd     = open( inPipe.c_str(), O_RDONLY | O_NONBLOCK );
-	fd.events = POLLIN | POLLERR;
+	// Open read-write to keep at least one writer endpoint attached; otherwise a FIFO opened
+	// read-only can spin on POLLHUP when there is no external writer.
+	fd.fd     = open( inPipe.c_str(), O_RDWR | O_NONBLOCK );
+	fd.events = POLLIN | POLLERR | POLLHUP;
 
 	if ( fd.fd < 0 ) {
 		bdvmi::logger << bdvmi::WARNING << "Failed to open debug pipe: " << strerror( errno ) << std::flush;
@@ -3976,6 +5969,61 @@ void IntrocoreManager::debugCommandsCallback()
 	}
 
 	string content;
+	struct HookLifecycleConsistencySnapshot
+	{
+		struct FamilyRegStats
+		{
+			size_t   keys{ 0 };
+			uint64_t refs{ 0 };
+			size_t   driftKeys{ 0 };
+		};
+
+		size_t activeKeys{ 0 };
+		uint64_t activeRefs{ 0 };
+		size_t modeDriftKeys{ 0 };
+		std::unordered_map<uint32_t, size_t> modeDriftByFamily;
+		std::unordered_map<uint32_t, FamilyRegStats> regsByFamily;
+	};
+
+	auto collectHookLifecycleConsistency = [&]() {
+		HookLifecycleConsistencySnapshot snapshot;
+		HvmiSettings::EptOptConfig cfgSnapshot;
+		std::unordered_map<uint32_t, std::string> modeOverridesSnapshot;
+
+		{
+			std::lock_guard<std::mutex> guard( settings_.mutex_ );
+			cfgSnapshot = settings_.eptOpt_;
+		}
+		{
+			std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+			modeOverridesSnapshot = deferredVerifyFamilyModeOverrides_;
+		}
+		{
+			std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+			for ( const auto &itReg : hookLifecycleRegistrationModesByKey_ ) {
+				if ( itReg.second.refs == 0U )
+					continue;
+
+				++snapshot.activeKeys;
+				snapshot.activeRefs += itReg.second.refs;
+
+				auto &familyStats = snapshot.regsByFamily[itReg.first.family];
+				++familyStats.keys;
+				familyStats.refs += itReg.second.refs;
+
+				const HookLifecycleMode expectedMode =
+				    resolveHookLifecycleModeForFamily( cfgSnapshot, modeOverridesSnapshot, itReg.first.family );
+				if ( hookLifecycleModeToWireValue( expectedMode ) == itReg.second.effectiveMode )
+					continue;
+
+				++snapshot.modeDriftKeys;
+				++snapshot.modeDriftByFamily[itReg.first.family];
+				++familyStats.driftKeys;
+			}
+		}
+
+		return snapshot;
+	};
 
 	while ( !stopDebugCommandsThread_ && !g_stop ) {
 		int ret = poll( &fd, 1, timeoutMsecs );
@@ -3986,7 +6034,24 @@ void IntrocoreManager::debugCommandsCallback()
 			break;
 		}
 
-		if ( ret > 0 && fd.revents & POLLIN ) {
+		if ( ret > 0 ) {
+			if ( fd.revents & ( POLLERR | POLLNVAL ) ) {
+				bdvmi::logger << bdvmi::WARNING
+				              << "Debug pipe poll() returned error flags: revents=0x"
+				              << std::hex << std::showbase << fd.revents << std::dec << std::noshowbase
+				              << std::flush;
+				usleep( 50000 );
+				continue;
+			}
+
+			// No writer connected (or writer disconnected): avoid hot-looping on POLLHUP.
+			if ( ( fd.revents & POLLHUP ) && !( fd.revents & POLLIN ) ) {
+				usleep( 50000 );
+				continue;
+			}
+		}
+
+		if ( ret > 0 && ( fd.revents & POLLIN ) ) {
 			char buffer[256];
 
 			do {
@@ -4000,7 +6065,12 @@ void IntrocoreManager::debugCommandsCallback()
 				break;
 			}
 
-			if ( ret ) {
+			if ( ret == 0 ) {
+				// End-of-stream on FIFO when no external writer is attached; keep waiting.
+				continue;
+			}
+
+			if ( ret > 0 ) {
 				content.append( buffer, static_cast<size_t>( ret ) );
 
 				size_t pos;
@@ -4024,6 +6094,1093 @@ void IntrocoreManager::debugCommandsCallback()
 						bdvmi::StatsCollector::instance().enable( false );
 					} else if ( command == "dumpstats" ) {
 						bdvmi::StatsCollector::instance().dump();
+					} else if ( command == "ept_opt_help" ) {
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt] commands: "
+						              << "ept_opt_status | ept_opt_enable <on|off> | "
+						              << "ept_opt_set <key> <value> | ept_opt_verify_now | "
+						              << "ept_opt_validate | ept_opt_validate_compact [top_n] | "
+						              << "ept_opt_reset_counters | ept_opt_family_set_mode <id> <mode> | "
+						              << "ept_opt_family_set_command <id> <cmd> | "
+						              << "ept_opt_family_set_lifecycle_command <id> <cmd_spec> | "
+						              << "ept_opt_family_set_cross_view_command <id> <cmd> | "
+						              << "ept_opt_family_list | ept_opt_family_clear"
+						              << std::flush;
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt] set keys: "
+						              << "telemetry, enable, dump, open_window_ms, hot_exec_window_ms, "
+						              << "hot_write_window_ms, hot_read_window_ms, cooldown_ms, "
+						              << "hot_gfn_threshold, hot_gfn_emergency, budget_ms_per_tick, "
+						              << "max_items_per_tick, topk, max_pages, sliding_window_ms, "
+						              << "auto_open_exec, auto_open_write, auto_open_read"
+						              << std::flush;
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt] deferred keys: "
+						              << "deferred_verify_enable, deferred_verify_min_interval_ms, "
+						              << "deferred_verify_command, deferred_verify_command_read, "
+						              << "deferred_verify_command_write, deferred_verify_command_exec, "
+						              << "deferred_verify_command_unknown, "
+						              << "deferred_verify_command_hot_read, "
+						              << "deferred_verify_command_hot_write, "
+						              << "deferred_verify_command_hot_exec, "
+						              << "deferred_verify_mode_default, "
+						              << "deferred_verify_mode_unknown, "
+						              << "deferred_verify_mode_hot_read, "
+						              << "deferred_verify_mode_hot_write, "
+						              << "deferred_verify_mode_hot_exec, "
+						              << "deferred_verify_on_read, deferred_verify_on_write, "
+						              << "deferred_verify_on_exec, "
+						              << "deferred_verify_run_cross_view, "
+						              << "deferred_verify_cross_view_on_read, "
+						              << "deferred_verify_cross_view_on_write, "
+						              << "deferred_verify_cross_view_on_exec, "
+						              << "deferred_verify_cross_view_command, "
+						              << "deferred_verify_cross_view_command_unknown, "
+						              << "deferred_verify_cross_view_command_hot_read, "
+						              << "deferred_verify_cross_view_command_hot_write, "
+						              << "deferred_verify_cross_view_command_hot_exec"
+						              << std::flush;
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt] deferred mode values: off | deferred | force "
+						              << "(family lifecycle aliases: strict | one_shot | deferred_verify | periodic_only)"
+						              << std::flush;
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt] hinted family ids: "
+						              << "0=unknown 1=inline_exec 2=static_write_anchors "
+						              << "3=generic_write 4=generic_read 5=internal_guard "
+						              << "6=process_exec_monitor 7=runtime_write_anchors"
+						              << std::flush;
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt] lifecycle command spec: "
+						              << "\"<enable>|<disable>\" or \"<enable>=><disable>\" or "
+						              << "\"<cmd_with_{state}>\" or \"enable:<cmd>\" or \"disable:<cmd>\" "
+						              << "(state -> enable/disable)"
+						              << std::flush;
+					} else if ( command == "ept_opt_status" ) {
+						HvmiSettings::EptOptConfig cfg;
+						size_t                      rateKeys = 0;
+						size_t                      familyModeOverrides = 0;
+						size_t                      familyCmdOverrides = 0;
+						size_t                      familyCvCmdOverrides = 0;
+						size_t                      familyLifecycleCmdOverrides = 0;
+						size_t                      familyHints = 0;
+						size_t                      familyPolicies = 0;
+						size_t                      lifecycleModes = 0;
+						size_t                      lifecycleExplicitFamilies = 0;
+						size_t                      lifecycleOneShotTriggered = 0;
+						size_t                      lifecycleOneShotAnchorTriggered = 0;
+						HookLifecycleConsistencySnapshot lifecycleConsistency;
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							cfg = settings_.eptOpt_;
+							familyPolicies = cfg.deferredVerifyFamilies.size();
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyRateMutex_ );
+							rateKeys = deferredVerifyLastRunByPage_.size();
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							familyModeOverrides = deferredVerifyFamilyModeOverrides_.size();
+							familyCmdOverrides = deferredVerifyFamilyCommandOverrides_.size();
+							familyCvCmdOverrides = deferredVerifyFamilyCrossViewCommandOverrides_.size();
+							familyLifecycleCmdOverrides = deferredVerifyFamilyLifecycleCommandOverrides_.size();
+							familyHints = deferredVerifyFamilyHintsByGfn_.size();
+						}
+						{
+							std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+							lifecycleModes = hookLifecycleEffectiveModeByFamily_.size();
+							lifecycleExplicitFamilies = hookLifecycleExplicitFamilies_.size();
+							lifecycleOneShotTriggered = hookLifecycleOneShotTriggeredFamilies_.size();
+							lifecycleOneShotAnchorTriggered = hookLifecycleOneShotTriggeredAnchors_.size();
+						}
+						lifecycleConsistency = collectHookLifecycleConsistency();
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: enable=" << ( cfg.enable ? 1 : 0 )
+						              << " telemetry=" << ( cfg.telemetry ? 1 : 0 )
+						              << " dump=" << ( cfg.dump ? 1 : 0 )
+						              << " window_ms=" << std::dec << cfg.openWindowMs
+						              << " hot_exec_window_ms=" << std::dec << cfg.hotExecWindowMs
+						              << " hot_write_window_ms=" << std::dec << cfg.hotWriteWindowMs
+						              << " hot_read_window_ms=" << std::dec << cfg.hotReadWindowMs
+						              << " cooldown_ms=" << std::dec << cfg.cooldownMs
+						              << " budget_ms_per_tick=" << std::dec << cfg.budgetMsPerTick
+						              << " max_items_per_tick=" << std::dec << cfg.maxItemsPerTick
+						              << " deferred_verify_enable=" << ( cfg.deferredVerifyEnable ? 1 : 0 )
+						              << " deferred_verify_min_interval_ms="
+						              << std::dec << cfg.deferredVerifyMinIntervalMs
+						              << " deferred_verify_command=\"" << cfg.deferredVerifyCommand << "\""
+						              << " deferred_verify_command_read=\"" << cfg.deferredVerifyCommandRead
+						              << "\""
+						              << " deferred_verify_command_write=\"" << cfg.deferredVerifyCommandWrite
+						              << "\""
+						              << " deferred_verify_command_exec=\"" << cfg.deferredVerifyCommandExec
+						              << "\""
+						              << " deferred_verify_command_unknown=\""
+						              << cfg.deferredVerifyCommandUnknown << "\""
+						              << " deferred_verify_command_hot_read=\""
+						              << cfg.deferredVerifyCommandHotRead << "\""
+						              << " deferred_verify_command_hot_write=\""
+						              << cfg.deferredVerifyCommandHotWrite << "\""
+						              << " deferred_verify_command_hot_exec=\""
+						              << cfg.deferredVerifyCommandHotExec << "\""
+						              << " deferred_verify_mode_default=\""
+						              << cfg.deferredVerifyModeDefault << "\""
+						              << " deferred_verify_mode_unknown=\""
+						              << cfg.deferredVerifyModeUnknown << "\""
+						              << " deferred_verify_mode_hot_read=\""
+						              << cfg.deferredVerifyModeHotRead << "\""
+						              << " deferred_verify_mode_hot_write=\""
+						              << cfg.deferredVerifyModeHotWrite << "\""
+						              << " deferred_verify_mode_hot_exec=\""
+						              << cfg.deferredVerifyModeHotExec << "\""
+						              << " deferred_verify_on_read=" << ( cfg.deferredVerifyOnRead ? 1 : 0 )
+						              << " deferred_verify_on_write=" << ( cfg.deferredVerifyOnWrite ? 1 : 0 )
+						              << " deferred_verify_on_exec=" << ( cfg.deferredVerifyOnExec ? 1 : 0 )
+						              << " deferred_verify_cross_view="
+						              << ( cfg.deferredVerifyRunCrossView ? 1 : 0 )
+						              << " deferred_verify_cross_view_on_read="
+						              << ( cfg.deferredVerifyCrossViewOnRead ? 1 : 0 )
+						              << " deferred_verify_cross_view_on_write="
+						              << ( cfg.deferredVerifyCrossViewOnWrite ? 1 : 0 )
+						              << " deferred_verify_cross_view_on_exec="
+						              << ( cfg.deferredVerifyCrossViewOnExec ? 1 : 0 )
+						              << " deferred_verify_cross_view_command=\""
+						              << cfg.deferredVerifyCrossViewCommand << "\""
+						              << " deferred_verify_cross_view_command_unknown=\""
+						              << cfg.deferredVerifyCrossViewCommandUnknown << "\""
+						              << " deferred_verify_cross_view_command_hot_read=\""
+						              << cfg.deferredVerifyCrossViewCommandHotRead << "\""
+						              << " deferred_verify_cross_view_command_hot_write=\""
+						              << cfg.deferredVerifyCrossViewCommandHotWrite << "\""
+						              << " deferred_verify_cross_view_command_hot_exec=\""
+						              << cfg.deferredVerifyCrossViewCommandHotExec << "\""
+						              << " deferred_verify_issued="
+						              << deferredVerifyIssued_.load( std::memory_order_relaxed )
+						              << " deferred_verify_suppressed="
+						              << deferredVerifySuppressed_.load( std::memory_order_relaxed )
+						              << " deferred_verify_filtered="
+						              << deferredVerifyFiltered_.load( std::memory_order_relaxed )
+						              << " deferred_verify_rate_keys=" << std::dec << rateKeys
+						              << " deferred_verify_family_mode_overrides=" << std::dec
+						              << familyModeOverrides
+						              << " deferred_verify_family_cmd_overrides=" << std::dec
+						              << familyCmdOverrides
+						              << " deferred_verify_family_cv_cmd_overrides=" << std::dec
+						              << familyCvCmdOverrides
+						              << " deferred_verify_family_lifecycle_cmd_overrides=" << std::dec
+						              << familyLifecycleCmdOverrides
+						              << " deferred_verify_family_policies=" << std::dec
+						              << familyPolicies
+						              << " deferred_verify_family_hints=" << std::dec
+						              << familyHints
+						              << " deferred_verify_hint_lookups=" << std::dec
+						              << deferredVerifyHintLookups_.load( std::memory_order_relaxed )
+						              << " deferred_verify_hint_hits=" << std::dec
+						              << deferredVerifyHintHits_.load( std::memory_order_relaxed )
+						              << " deferred_verify_hint_misses=" << std::dec
+						              << deferredVerifyHintMisses_.load( std::memory_order_relaxed )
+						              << " deferred_verify_hint_promotions=" << std::dec
+						              << deferredVerifyHintPromotions_.load( std::memory_order_relaxed )
+						              << " deferred_verify_hint_pruned_expired=" << std::dec
+						              << deferredVerifyHintPrunedExpired_.load( std::memory_order_relaxed )
+						              << " deferred_verify_hint_pruned_capacity=" << std::dec
+						              << deferredVerifyHintPrunedCapacity_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_modes=" << std::dec << lifecycleModes
+						              << " hook_lifecycle_explicit_families=" << std::dec
+						              << lifecycleExplicitFamilies
+						              << " hook_lifecycle_one_shot_triggered=" << std::dec
+						              << lifecycleOneShotTriggered
+						              << " hook_lifecycle_one_shot_anchor_triggered=" << std::dec
+						              << lifecycleOneShotAnchorTriggered
+						              << " hook_lifecycle_registered_keys=" << std::dec
+						              << lifecycleConsistency.activeKeys
+						              << " hook_lifecycle_registered_refs=" << std::dec
+						              << lifecycleConsistency.activeRefs
+						              << " hook_lifecycle_registered_mode_drift=" << std::dec
+						              << lifecycleConsistency.modeDriftKeys
+						              << " hook_lifecycle_apply_actions=" << std::dec
+						              << hookLifecycleApplyActions_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_apply_errors=" << std::dec
+						              << hookLifecycleApplyErrors_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_resync_actions=" << std::dec
+						              << hookLifecycleResyncActions_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_resync_errors=" << std::dec
+						              << hookLifecycleResyncErrors_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_resync_skipped=" << std::dec
+						              << hookLifecycleResyncSkipped_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_one_shot_triggers=" << std::dec
+						              << hookLifecycleOneShotTriggers_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_one_shot_actions=" << std::dec
+						              << hookLifecycleOneShotActions_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_periodic_suppressed=" << std::dec
+						              << hookLifecyclePeriodicSuppressed_.load( std::memory_order_relaxed )
+						              << " hook_lifecycle_strict_suppressed=" << std::dec
+						              << hookLifecycleStrictSuppressed_.load( std::memory_order_relaxed )
+						              << std::flush;
+					} else if ( command == "ept_opt_validate" || command == "ept_opt_validate_compact" ||
+					            command.rfind( "ept_opt_validate_compact ", 0 ) == 0 ) {
+						bool compact = false;
+						size_t compactTopN = 5U;
+						if ( command == "ept_opt_validate_compact" ||
+						     command.rfind( "ept_opt_validate_compact ", 0 ) == 0 )
+						{
+							compact = true;
+							if ( command.rfind( "ept_opt_validate_compact ", 0 ) == 0 ) {
+								std::string value =
+								    command.substr( std::string( "ept_opt_validate_compact " ).size() );
+								trim( value );
+								uint32_t parsedTopN = 0;
+								if ( !value.empty() ) {
+									if ( !parseU32Word( value, parsedTopN ) || parsedTopN == 0U ) {
+										bdvmi::logger << bdvmi::WARNING
+										              << "Usage: ept_opt_validate_compact [top_n>0]"
+										              << std::flush;
+										continue;
+									}
+									compactTopN = parsedTopN;
+								}
+							}
+						}
+						const HookLifecycleConsistencySnapshot lifecycleConsistency =
+						    collectHookLifecycleConsistency();
+
+						bdvmi::logger << ( lifecycleConsistency.modeDriftKeys == 0U ? bdvmi::INFO
+						                                                          : bdvmi::WARNING )
+						              << "BDINT [ept-opt] validate:"
+						              << " ok=" << std::dec
+						              << ( lifecycleConsistency.modeDriftKeys == 0U ? 1 : 0 )
+						              << " active_keys=" << std::dec << lifecycleConsistency.activeKeys
+						              << " active_refs=" << std::dec << lifecycleConsistency.activeRefs
+						              << " mode_drift_keys=" << std::dec
+						              << lifecycleConsistency.modeDriftKeys
+						              << " compact=" << std::dec << ( compact ? 1 : 0 )
+						              << std::flush;
+
+						if ( !lifecycleConsistency.modeDriftByFamily.empty() ) {
+							std::vector<std::pair<uint32_t, size_t>> driftList;
+							driftList.reserve( lifecycleConsistency.modeDriftByFamily.size() );
+							for ( const auto &it : lifecycleConsistency.modeDriftByFamily )
+								driftList.emplace_back( it.first, it.second );
+
+							if ( compact ) {
+								std::sort(
+								    driftList.begin(), driftList.end(),
+								    []( const auto &a, const auto &b ) {
+									    if ( a.second != b.second )
+										    return a.second > b.second;
+									    return a.first < b.first;
+								    } );
+							} else {
+								std::sort(
+								    driftList.begin(), driftList.end(),
+								    []( const auto &a, const auto &b ) { return a.first < b.first; } );
+							}
+
+							size_t emitted = 0;
+							const size_t maxLines = compact ? compactTopN : driftList.size();
+							for ( const auto &it : driftList ) {
+								if ( emitted >= maxLines )
+									break;
+								bdvmi::logger << bdvmi::WARNING
+								              << "BDINT [ept-opt] validate drift family=" << std::dec << it.first
+								              << " mode_drift_keys=" << std::dec << it.second
+								              << std::flush;
+								++emitted;
+							}
+
+							if ( compact && driftList.size() > emitted ) {
+								bdvmi::logger << bdvmi::WARNING
+								              << "BDINT [ept-opt] validate drift remaining_families="
+								              << std::dec << ( driftList.size() - emitted )
+								              << std::flush;
+							}
+						}
+					} else if ( command == "ept_opt_family_list" ) {
+						HvmiSettings::EptOptConfig                                   cfg;
+						std::unordered_map<uint32_t, std::string>                  modeOverrides;
+						std::unordered_map<uint32_t, std::string>                  commandOverrides;
+						std::unordered_map<uint32_t, std::string>                  cvCommandOverrides;
+						std::unordered_map<uint32_t, std::string>                  lifecycleCommandOverrides;
+						std::unordered_map<uint32_t, uint8_t>                      lifecycleModes;
+						std::unordered_set<uint32_t>                               explicitLifecycleFamilies;
+						std::unordered_set<uint32_t>                               oneShotTriggered;
+						HookLifecycleConsistencySnapshot                            lifecycleConsistency;
+
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							cfg = settings_.eptOpt_;
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							modeOverrides = deferredVerifyFamilyModeOverrides_;
+							commandOverrides = deferredVerifyFamilyCommandOverrides_;
+							cvCommandOverrides = deferredVerifyFamilyCrossViewCommandOverrides_;
+							lifecycleCommandOverrides = deferredVerifyFamilyLifecycleCommandOverrides_;
+						}
+						{
+							std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+							lifecycleModes = hookLifecycleEffectiveModeByFamily_;
+							explicitLifecycleFamilies = hookLifecycleExplicitFamilies_;
+							oneShotTriggered = hookLifecycleOneShotTriggeredFamilies_;
+						}
+						lifecycleConsistency = collectHookLifecycleConsistency();
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt] family list: config_entries="
+						              << std::dec << cfg.deferredVerifyFamilies.size()
+						              << " runtime_mode_overrides=" << modeOverrides.size()
+						              << " runtime_command_overrides=" << commandOverrides.size()
+						              << " runtime_cv_command_overrides=" << cvCommandOverrides.size()
+						              << " runtime_lifecycle_command_overrides=" << lifecycleCommandOverrides.size()
+						              << " lifecycle_modes=" << lifecycleModes.size()
+						              << " lifecycle_explicit_families=" << explicitLifecycleFamilies.size()
+						              << " one_shot_triggered=" << oneShotTriggered.size()
+						              << " registered_keys=" << lifecycleConsistency.activeKeys
+						              << " registered_refs=" << lifecycleConsistency.activeRefs
+						              << " registered_mode_drift_keys=" << lifecycleConsistency.modeDriftKeys
+						              << std::flush;
+
+						static const uint32_t kKnownFamilies[] = {
+							eptOptFamilyUnknown,
+							eptOptFamilyInlineExec,
+							eptOptFamilyStaticWriteAnchors,
+							eptOptFamilyGenericWrite,
+							eptOptFamilyGenericRead,
+							eptOptFamilyInternalGuard,
+							eptOptFamilyProcessExecMonitor,
+							eptOptFamilyRuntimeWriteAnchors,
+						};
+						std::unordered_set<uint32_t> listedFamilies;
+						for ( uint32_t family : kKnownFamilies )
+							listedFamilies.insert( family );
+
+						for ( uint32_t family : kKnownFamilies ) {
+							HookLifecycleMode effective = defaultHookLifecycleModeForFamily( family );
+							const auto itLifecycle = lifecycleModes.find( family );
+							if ( itLifecycle != lifecycleModes.end() )
+								effective = static_cast<HookLifecycleMode>( itLifecycle->second );
+							size_t activeKeys = 0;
+							uint64_t activeRefs = 0;
+							size_t driftKeys = 0;
+							const auto itRegs = lifecycleConsistency.regsByFamily.find( family );
+							if ( itRegs != lifecycleConsistency.regsByFamily.end() ) {
+								activeKeys = itRegs->second.keys;
+								activeRefs = itRegs->second.refs;
+								driftKeys = itRegs->second.driftKeys;
+							}
+
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt] family effective id=" << std::dec << family
+							              << " lifecycle_mode=\"" << hookLifecycleModeToString( effective ) << "\""
+							              << " lifecycle_explicit="
+							              << ( explicitLifecycleFamilies.find( family ) != explicitLifecycleFamilies.end() ? 1 : 0 )
+							              << " one_shot_triggered="
+							              << ( oneShotTriggered.find( family ) != oneShotTriggered.end() ? 1 : 0 )
+							              << " active_reg_keys=" << std::dec << activeKeys
+							              << " active_reg_refs=" << std::dec << activeRefs
+							              << " mode_drift_keys=" << std::dec << driftKeys
+							              << std::flush;
+						}
+
+						auto printEffectiveFamily = [&]( uint32_t family ) {
+							HookLifecycleMode effective = defaultHookLifecycleModeForFamily( family );
+							const auto itLifecycle = lifecycleModes.find( family );
+							if ( itLifecycle != lifecycleModes.end() )
+								effective = static_cast<HookLifecycleMode>( itLifecycle->second );
+							size_t activeKeys = 0;
+							uint64_t activeRefs = 0;
+							size_t driftKeys = 0;
+							const auto itRegs = lifecycleConsistency.regsByFamily.find( family );
+							if ( itRegs != lifecycleConsistency.regsByFamily.end() ) {
+								activeKeys = itRegs->second.keys;
+								activeRefs = itRegs->second.refs;
+								driftKeys = itRegs->second.driftKeys;
+							}
+
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt] family effective id=" << std::dec << family
+							              << " lifecycle_mode=\"" << hookLifecycleModeToString( effective ) << "\""
+							              << " lifecycle_explicit="
+							              << ( explicitLifecycleFamilies.find( family ) != explicitLifecycleFamilies.end() ? 1 : 0 )
+							              << " one_shot_triggered="
+							              << ( oneShotTriggered.find( family ) != oneShotTriggered.end() ? 1 : 0 )
+							              << " active_reg_keys=" << std::dec << activeKeys
+							              << " active_reg_refs=" << std::dec << activeRefs
+							              << " mode_drift_keys=" << std::dec << driftKeys
+							              << std::flush;
+						};
+
+						for ( const auto &it : lifecycleModes ) {
+							if ( listedFamilies.insert( it.first ).second )
+								printEffectiveFamily( it.first );
+						}
+						for ( const auto &it : modeOverrides ) {
+							if ( listedFamilies.insert( it.first ).second )
+								printEffectiveFamily( it.first );
+						}
+						for ( const auto &it : commandOverrides ) {
+							if ( listedFamilies.insert( it.first ).second )
+								printEffectiveFamily( it.first );
+						}
+						for ( const auto &it : cvCommandOverrides ) {
+							if ( listedFamilies.insert( it.first ).second )
+								printEffectiveFamily( it.first );
+						}
+						for ( const auto &it : lifecycleCommandOverrides ) {
+							if ( listedFamilies.insert( it.first ).second )
+								printEffectiveFamily( it.first );
+						}
+						for ( const auto &policy : cfg.deferredVerifyFamilies ) {
+							if ( listedFamilies.insert( policy.id ).second )
+								printEffectiveFamily( policy.id );
+						}
+						for ( const auto &it : lifecycleConsistency.regsByFamily ) {
+							if ( listedFamilies.insert( it.first ).second )
+								printEffectiveFamily( it.first );
+						}
+
+						for ( const auto &policy : cfg.deferredVerifyFamilies ) {
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt] family config id=" << std::dec << policy.id
+							              << " mode=\"" << policy.mode
+							              << "\" command=\"" << policy.command
+							              << "\" cross_view_command=\"" << policy.crossViewCommand
+							              << "\" lifecycle_command=\"" << policy.lifecycleCommand << "\""
+							              << std::flush;
+						}
+
+						for ( const auto &it : modeOverrides ) {
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt] family runtime mode override id="
+							              << std::dec << it.first << " mode=\"" << it.second << "\""
+							              << std::flush;
+						}
+
+						for ( const auto &it : commandOverrides ) {
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt] family runtime command override id="
+							              << std::dec << it.first << " command=\"" << it.second << "\""
+							              << std::flush;
+						}
+
+						for ( const auto &it : cvCommandOverrides ) {
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt] family runtime cross-view command override id="
+							              << std::dec << it.first << " command=\"" << it.second << "\""
+							              << std::flush;
+						}
+
+						for ( const auto &it : lifecycleCommandOverrides ) {
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt] family runtime lifecycle command override id="
+							              << std::dec << it.first << " command=\"" << it.second << "\""
+							              << std::flush;
+						}
+					} else if ( command.rfind( "ept_opt_enable ", 0 ) == 0 ) {
+						std::string value = command.substr( std::string( "ept_opt_enable " ).size() );
+						trim( value );
+
+						bool enable = false;
+						if ( !parseBoolWord( value, enable ) ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "Usage: ept_opt_enable <on|off|1|0>"
+							              << std::flush;
+							continue;
+						}
+
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							settings_.eptOpt_.enable = enable;
+							// OPEN/REARM requires telemetry; keep this auto-enabled when EPT opt is enabled.
+							if ( enable )
+								settings_.eptOpt_.telemetry = true;
+							applyEptOptRuntimeEnv( settings_.eptOpt_ );
+						}
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: libbdvmi ept-opt "
+						              << ( enable ? "enabled" : "disabled" )
+						              << " (runtime env updated; takes effect without domain restart)"
+						              << std::flush;
+						applyHookLifecyclePolicies();
+						if ( enable )
+							rebuildDeferredVerifyFamilyHintsFromRegistrations( false );
+					} else if ( command.rfind( "ept_opt_set ", 0 ) == 0 ) {
+						std::string args = command.substr( std::string( "ept_opt_set " ).size() );
+						trim( args );
+
+						const size_t split = args.find( ' ' );
+						if ( split == std::string::npos ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "Usage: ept_opt_set <key> <value>"
+							              << std::flush;
+							continue;
+						}
+
+						std::string key = args.substr( 0, split );
+						std::string value = args.substr( split + 1 );
+						trim( key );
+						trim( value );
+
+						bool                        updated = false;
+						bool                        libbdvmiFieldUpdated = false;
+						HvmiSettings::EptOptConfig  cfgSnapshot;
+
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							auto &cfg = settings_.eptOpt_;
+
+							auto setBool = [&]( bool &field, bool libbdvmiField ) {
+								bool parsed = false;
+								if ( !parseBoolWord( value, parsed ) )
+									return false;
+
+								field = parsed;
+								updated = true;
+								libbdvmiFieldUpdated = libbdvmiFieldUpdated || libbdvmiField;
+								return true;
+							};
+
+							auto setU32 = [&]( uint32_t &field, bool libbdvmiField ) {
+								uint32_t parsed = 0;
+								if ( !parseU32Word( value, parsed ) )
+									return false;
+
+								field = parsed;
+								updated = true;
+								libbdvmiFieldUpdated = libbdvmiFieldUpdated || libbdvmiField;
+								return true;
+							};
+
+							if ( key == "telemetry" ) {
+								(void)setBool( cfg.telemetry, true );
+							} else if ( key == "enable" ) {
+								if ( setBool( cfg.enable, true ) && cfg.enable )
+									cfg.telemetry = true;
+							} else if ( key == "dump" ) {
+								(void)setBool( cfg.dump, true );
+							} else if ( key == "open_window_ms" ) {
+								(void)setU32( cfg.openWindowMs, true );
+							} else if ( key == "hot_exec_window_ms" ) {
+								(void)setU32( cfg.hotExecWindowMs, true );
+							} else if ( key == "hot_write_window_ms" ) {
+								(void)setU32( cfg.hotWriteWindowMs, true );
+							} else if ( key == "hot_read_window_ms" ) {
+								(void)setU32( cfg.hotReadWindowMs, true );
+							} else if ( key == "cooldown_ms" ) {
+								(void)setU32( cfg.cooldownMs, true );
+							} else if ( key == "hot_gfn_threshold" ) {
+								(void)setU32( cfg.hotGfnThreshold, true );
+							} else if ( key == "hot_gfn_emergency" ) {
+								(void)setU32( cfg.hotGfnEmergency, true );
+							} else if ( key == "budget_ms_per_tick" ) {
+								(void)setU32( cfg.budgetMsPerTick, true );
+							} else if ( key == "max_items_per_tick" ) {
+								(void)setU32( cfg.maxItemsPerTick, true );
+							} else if ( key == "topk" ) {
+								(void)setU32( cfg.topK, true );
+							} else if ( key == "max_pages" ) {
+								(void)setU32( cfg.maxPages, true );
+							} else if ( key == "sliding_window_ms" ) {
+								(void)setU32( cfg.slidingWindowMs, true );
+							} else if ( key == "auto_open_exec" ) {
+								(void)setBool( cfg.autoOpenExec, true );
+							} else if ( key == "auto_open_write" ) {
+								(void)setBool( cfg.autoOpenWrite, true );
+							} else if ( key == "auto_open_read" ) {
+								(void)setBool( cfg.autoOpenRead, true );
+							} else if ( key == "deferred_verify_enable" ) {
+								(void)setBool( cfg.deferredVerifyEnable, false );
+							} else if ( key == "deferred_verify_run_cross_view" ) {
+								(void)setBool( cfg.deferredVerifyRunCrossView, false );
+							} else if ( key == "deferred_verify_min_interval_ms" ) {
+								(void)setU32( cfg.deferredVerifyMinIntervalMs, false );
+							} else if ( key == "deferred_verify_command" ) {
+								cfg.deferredVerifyCommand = value;
+								updated = true;
+							} else if ( key == "deferred_verify_command_read" ) {
+								cfg.deferredVerifyCommandRead = value;
+								updated = true;
+							} else if ( key == "deferred_verify_command_write" ) {
+								cfg.deferredVerifyCommandWrite = value;
+								updated = true;
+							} else if ( key == "deferred_verify_command_exec" ) {
+								cfg.deferredVerifyCommandExec = value;
+								updated = true;
+							} else if ( key == "deferred_verify_command_unknown" ) {
+								cfg.deferredVerifyCommandUnknown = value;
+								updated = true;
+							} else if ( key == "deferred_verify_command_hot_read" ) {
+								cfg.deferredVerifyCommandHotRead = value;
+								updated = true;
+							} else if ( key == "deferred_verify_command_hot_write" ) {
+								cfg.deferredVerifyCommandHotWrite = value;
+								updated = true;
+							} else if ( key == "deferred_verify_command_hot_exec" ) {
+								cfg.deferredVerifyCommandHotExec = value;
+								updated = true;
+							} else if ( key == "deferred_verify_mode_default" ) {
+								DeferredVerifyMode parsedMode = DeferredVerifyMode::Deferred;
+								if ( parseDeferredVerifyModeWord( value, parsedMode ) ) {
+									cfg.deferredVerifyModeDefault = value;
+									updated = true;
+								}
+							} else if ( key == "deferred_verify_mode_unknown" ) {
+								DeferredVerifyMode parsedMode = DeferredVerifyMode::Deferred;
+								if ( parseDeferredVerifyModeWord( value, parsedMode ) ) {
+									cfg.deferredVerifyModeUnknown = value;
+									updated = true;
+								}
+							} else if ( key == "deferred_verify_mode_hot_read" ) {
+								DeferredVerifyMode parsedMode = DeferredVerifyMode::Deferred;
+								if ( parseDeferredVerifyModeWord( value, parsedMode ) ) {
+									cfg.deferredVerifyModeHotRead = value;
+									updated = true;
+								}
+							} else if ( key == "deferred_verify_mode_hot_write" ) {
+								DeferredVerifyMode parsedMode = DeferredVerifyMode::Deferred;
+								if ( parseDeferredVerifyModeWord( value, parsedMode ) ) {
+									cfg.deferredVerifyModeHotWrite = value;
+									updated = true;
+								}
+							} else if ( key == "deferred_verify_mode_hot_exec" ) {
+								DeferredVerifyMode parsedMode = DeferredVerifyMode::Deferred;
+								if ( parseDeferredVerifyModeWord( value, parsedMode ) ) {
+									cfg.deferredVerifyModeHotExec = value;
+									updated = true;
+								}
+							} else if ( key == "deferred_verify_on_read" ) {
+								(void)setBool( cfg.deferredVerifyOnRead, false );
+							} else if ( key == "deferred_verify_on_write" ) {
+								(void)setBool( cfg.deferredVerifyOnWrite, false );
+							} else if ( key == "deferred_verify_on_exec" ) {
+								(void)setBool( cfg.deferredVerifyOnExec, false );
+							} else if ( key == "deferred_verify_cross_view_command" ) {
+								cfg.deferredVerifyCrossViewCommand = value;
+								updated = true;
+							} else if ( key == "deferred_verify_cross_view_command_unknown" ) {
+								cfg.deferredVerifyCrossViewCommandUnknown = value;
+								updated = true;
+							} else if ( key == "deferred_verify_cross_view_command_hot_read" ) {
+								cfg.deferredVerifyCrossViewCommandHotRead = value;
+								updated = true;
+							} else if ( key == "deferred_verify_cross_view_command_hot_write" ) {
+								cfg.deferredVerifyCrossViewCommandHotWrite = value;
+								updated = true;
+							} else if ( key == "deferred_verify_cross_view_command_hot_exec" ) {
+								cfg.deferredVerifyCrossViewCommandHotExec = value;
+								updated = true;
+							} else if ( key == "deferred_verify_cross_view_on_read" ) {
+								(void)setBool( cfg.deferredVerifyCrossViewOnRead, false );
+							} else if ( key == "deferred_verify_cross_view_on_write" ) {
+								(void)setBool( cfg.deferredVerifyCrossViewOnWrite, false );
+							} else if ( key == "deferred_verify_cross_view_on_exec" ) {
+								(void)setBool( cfg.deferredVerifyCrossViewOnExec, false );
+							}
+
+							cfgSnapshot = cfg;
+						}
+
+						if ( !updated ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "BDINT [ept-opt]: invalid key/value for ept_opt_set: key='"
+							              << key << "' value='" << value << "'"
+							              << std::flush;
+							continue;
+						}
+
+						if ( libbdvmiFieldUpdated )
+							applyEptOptRuntimeEnv( cfgSnapshot );
+
+						if ( key == "deferred_verify_enable" && cfgSnapshot.deferredVerifyEnable )
+							rebuildDeferredVerifyFamilyHintsFromRegistrations( false );
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: set " << key << "=" << value
+						              << ( libbdvmiFieldUpdated
+						                       ? " (runtime env updated; effective without domain restart)"
+						                       : " (effective immediately)" )
+						              << std::flush;
+					} else if ( command.rfind( "ept_opt_family_set_mode ", 0 ) == 0 ) {
+						std::string args = command.substr( std::string( "ept_opt_family_set_mode " ).size() );
+						trim( args );
+
+						const size_t split = args.find( ' ' );
+						if ( split == std::string::npos ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "Usage: ept_opt_family_set_mode <family_id> "
+							                 "<strict|one_shot|deferred_verify|periodic_only|off|deferred|force|->"
+							              << std::flush;
+							continue;
+						}
+
+						std::string familyWord = args.substr( 0, split );
+						std::string modeWord = args.substr( split + 1 );
+						trim( familyWord );
+						trim( modeWord );
+
+						uint32_t family = 0;
+						if ( !parseU32Word( familyWord, family ) ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "BDINT [ept-opt]: invalid family_id for ept_opt_family_set_mode"
+							              << std::flush;
+							continue;
+						}
+
+						if ( modeWord == "-" ) {
+							{
+								std::lock_guard<std::mutex> guard( settings_.mutex_ );
+								auto *policy = findDeferredVerifyFamilyPolicyMutable( settings_.eptOpt_, family );
+								if ( policy ) {
+									policy->mode.clear();
+									compactDeferredVerifyFamilyPolicies( settings_.eptOpt_ );
+								}
+							}
+							{
+								std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+								deferredVerifyFamilyModeOverrides_.erase( family );
+							}
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt]: cleared family mode override/policy for family="
+							              << std::dec << family << std::flush;
+							applyHookLifecyclePolicies();
+							continue;
+						}
+
+						std::string normalizedMode = modeWord;
+						HookLifecycleMode parsedLifecycle = HookLifecycleMode::DeferredVerify;
+						if ( parseHookLifecycleModeWord( modeWord, parsedLifecycle ) ) {
+							normalizedMode = hookLifecycleModeToString( parsedLifecycle );
+						} else {
+							DeferredVerifyMode parsedMode = DeferredVerifyMode::Deferred;
+							if ( !parseDeferredVerifyModeWord( modeWord, parsedMode ) ) {
+								bdvmi::logger << bdvmi::WARNING
+								              << "BDINT [ept-opt]: invalid mode for ept_opt_family_set_mode"
+								              << std::flush;
+								continue;
+							}
+							normalizedMode = deferredVerifyModeToString( parsedMode );
+						}
+
+						if ( normalizedMode.empty() ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "BDINT [ept-opt]: invalid mode for ept_opt_family_set_mode"
+							              << std::flush;
+							continue;
+						}
+
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							auto &policy = ensureDeferredVerifyFamilyPolicy( settings_.eptOpt_, family );
+							policy.mode = normalizedMode;
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							deferredVerifyFamilyModeOverrides_[family] = normalizedMode;
+						}
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: set family mode override family="
+						              << std::dec << family << " mode="
+						              << normalizedMode << std::flush;
+						applyHookLifecyclePolicies();
+					} else if ( command.rfind( "ept_opt_family_set_command ", 0 ) == 0 ) {
+						std::string args = command.substr( std::string( "ept_opt_family_set_command " ).size() );
+						trim( args );
+
+						const size_t split = args.find( ' ' );
+						if ( split == std::string::npos ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "Usage: ept_opt_family_set_command <family_id> <command|->"
+							              << std::flush;
+							continue;
+						}
+
+						std::string familyWord = args.substr( 0, split );
+						std::string cmdWord = args.substr( split + 1 );
+						trim( familyWord );
+						trim( cmdWord );
+
+						uint32_t family = 0;
+						if ( !parseU32Word( familyWord, family ) ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "BDINT [ept-opt]: invalid family_id for ept_opt_family_set_command"
+							              << std::flush;
+							continue;
+						}
+
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							if ( cmdWord == "-" ) {
+								auto *policy = findDeferredVerifyFamilyPolicyMutable( settings_.eptOpt_, family );
+								if ( policy ) {
+									policy->command.clear();
+									compactDeferredVerifyFamilyPolicies( settings_.eptOpt_ );
+								}
+							} else {
+								auto &policy = ensureDeferredVerifyFamilyPolicy( settings_.eptOpt_, family );
+								policy.command = cmdWord;
+							}
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							if ( cmdWord == "-" )
+								deferredVerifyFamilyCommandOverrides_.erase( family );
+							else
+								deferredVerifyFamilyCommandOverrides_[family] = cmdWord;
+						}
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: "
+						              << ( cmdWord == "-" ? "cleared" : "set" )
+						              << " family deferred command override family="
+						              << std::dec << family
+						              << ( cmdWord == "-" ? "" : ( " cmd=\"" + cmdWord + "\"" ) )
+						              << std::flush;
+					} else if ( command.rfind( "ept_opt_family_set_lifecycle_command ", 0 ) == 0 ) {
+						std::string args =
+						    command.substr( std::string( "ept_opt_family_set_lifecycle_command " ).size() );
+						trim( args );
+
+						const size_t split = args.find( ' ' );
+						if ( split == std::string::npos ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "Usage: ept_opt_family_set_lifecycle_command <family_id> <command_spec|->"
+							              << std::flush;
+							continue;
+						}
+
+						std::string familyWord = args.substr( 0, split );
+						std::string cmdWord = args.substr( split + 1 );
+						trim( familyWord );
+						trim( cmdWord );
+
+						uint32_t family = 0;
+						if ( !parseU32Word( familyWord, family ) ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "BDINT [ept-opt]: invalid family_id for ept_opt_family_set_lifecycle_command"
+							              << std::flush;
+							continue;
+						}
+
+						if ( cmdWord != "-" ) {
+							HookLifecycleCommands parsed;
+							if ( !parseHookLifecycleCommandSpec( cmdWord, parsed ) ) {
+								bdvmi::logger << bdvmi::WARNING
+								              << "BDINT [ept-opt]: invalid lifecycle command spec; "
+								                 "expected '<enable>|<disable>', '<enable>=><disable>', "
+								                 "'{state}' template, 'enable:<cmd>' or 'disable:<cmd>'"
+								              << std::flush;
+								continue;
+							}
+						}
+
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							if ( cmdWord == "-" ) {
+								auto *policy = findDeferredVerifyFamilyPolicyMutable( settings_.eptOpt_, family );
+								if ( policy ) {
+									policy->lifecycleCommand.clear();
+									compactDeferredVerifyFamilyPolicies( settings_.eptOpt_ );
+								}
+							} else {
+								auto &policy = ensureDeferredVerifyFamilyPolicy( settings_.eptOpt_, family );
+								policy.lifecycleCommand = cmdWord;
+							}
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							if ( cmdWord == "-" )
+								deferredVerifyFamilyLifecycleCommandOverrides_.erase( family );
+							else
+								deferredVerifyFamilyLifecycleCommandOverrides_[family] = cmdWord;
+						}
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: "
+						              << ( cmdWord == "-" ? "cleared" : "set" )
+						              << " family lifecycle command override family="
+						              << std::dec << family
+						              << ( cmdWord == "-" ? "" : ( " cmd=\"" + cmdWord + "\"" ) )
+						              << std::flush;
+						applyHookLifecyclePolicies();
+					} else if ( command.rfind( "ept_opt_family_set_cross_view_command ", 0 ) == 0 ) {
+						std::string args =
+						    command.substr( std::string( "ept_opt_family_set_cross_view_command " ).size() );
+						trim( args );
+
+						const size_t split = args.find( ' ' );
+						if ( split == std::string::npos ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "Usage: ept_opt_family_set_cross_view_command <family_id> <command|->"
+							              << std::flush;
+							continue;
+						}
+
+						std::string familyWord = args.substr( 0, split );
+						std::string cmdWord = args.substr( split + 1 );
+						trim( familyWord );
+						trim( cmdWord );
+
+						uint32_t family = 0;
+						if ( !parseU32Word( familyWord, family ) ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "BDINT [ept-opt]: invalid family_id for ept_opt_family_set_cross_view_command"
+							              << std::flush;
+							continue;
+						}
+
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							if ( cmdWord == "-" ) {
+								auto *policy = findDeferredVerifyFamilyPolicyMutable( settings_.eptOpt_, family );
+								if ( policy ) {
+									policy->crossViewCommand.clear();
+									compactDeferredVerifyFamilyPolicies( settings_.eptOpt_ );
+								}
+							} else {
+								auto &policy = ensureDeferredVerifyFamilyPolicy( settings_.eptOpt_, family );
+								policy.crossViewCommand = cmdWord;
+							}
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							if ( cmdWord == "-" )
+								deferredVerifyFamilyCrossViewCommandOverrides_.erase( family );
+							else
+								deferredVerifyFamilyCrossViewCommandOverrides_[family] = cmdWord;
+						}
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: "
+						              << ( cmdWord == "-" ? "cleared" : "set" )
+						              << " family cross-view command override family="
+						              << std::dec << family
+						              << ( cmdWord == "-" ? "" : ( " cmd=\"" + cmdWord + "\"" ) )
+						              << std::flush;
+					} else if ( command == "ept_opt_family_clear" ) {
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							settings_.eptOpt_.deferredVerifyFamilies.clear();
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							deferredVerifyFamilyModeOverrides_.clear();
+							deferredVerifyFamilyCommandOverrides_.clear();
+							deferredVerifyFamilyCrossViewCommandOverrides_.clear();
+							deferredVerifyFamilyLifecycleCommandOverrides_.clear();
+							deferredVerifyFamilyHintsByGfn_.clear();
+						}
+						{
+							std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+							hookLifecycleEffectiveModeByFamily_.clear();
+							hookLifecycleExplicitFamilies_.clear();
+							hookLifecycleOneShotTriggeredFamilies_.clear();
+							hookLifecycleOneShotTriggeredAnchors_.clear();
+						}
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: cleared all family policies, overrides and family hints"
+						              << std::flush;
+						applyHookLifecyclePolicies();
+						{
+							const HookLifecycleConsistencySnapshot lifecycleConsistency =
+							    collectHookLifecycleConsistency();
+
+							bdvmi::logger << bdvmi::INFO
+							              << "BDINT [ept-opt]: family_clear post-apply consistency"
+							              << " active_keys=" << std::dec << lifecycleConsistency.activeKeys
+							              << " active_refs=" << std::dec << lifecycleConsistency.activeRefs
+							              << " mode_drift_keys=" << std::dec
+							              << lifecycleConsistency.modeDriftKeys
+							              << std::flush;
+						}
+					} else if ( command == "ept_opt_verify_now" ) {
+						HvmiSettings::EptOptConfig cfg;
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							cfg = settings_.eptOpt_;
+						}
+
+						std::string primaryCommand = cfg.deferredVerifyCommand;
+						if ( primaryCommand.empty() )
+							primaryCommand = "!rk_bl_check";
+
+						if ( isGuestWindows() && 0 == primaryCommand.find( "!rk_", 0 ) ) {
+							bdvmi::logger << bdvmi::WARNING
+							              << "BDINT [ept-opt]: ept_opt_verify_now skipped (Linux RK command on Windows guest)"
+							              << std::flush;
+							continue;
+						}
+
+						const INTSTATUS st = runIntroCommand( primaryCommand );
+						if ( INT_SUCCESS( st ) )
+							deferredVerifyIssued_.fetch_add( 1, std::memory_order_relaxed );
+
+						if ( cfg.deferredVerifyRunCrossView ) {
+							std::string cvCommand = cfg.deferredVerifyCrossViewCommand;
+							if ( cvCommand.empty() )
+								cvCommand = "!rk_cv_run";
+
+							if ( isGuestWindows() && 0 == cvCommand.find( "!rk_", 0 ) ) {
+								bdvmi::logger << bdvmi::WARNING
+								              << "BDINT [ept-opt]: ept_opt_verify_now cross-view skipped (Linux RK command on Windows guest)"
+								              << std::flush;
+								continue;
+							}
+							(void)runIntroCommand( cvCommand );
+						}
+
+						deferredVerifyLastRunMs_.store( monotonicMsNow(), std::memory_order_relaxed );
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: forced deferred verify commands executed"
+						              << std::flush;
+					} else if ( command == "ept_opt_reset_counters" ) {
+						deferredVerifyIssued_.store( 0, std::memory_order_relaxed );
+						deferredVerifySuppressed_.store( 0, std::memory_order_relaxed );
+						deferredVerifyFiltered_.store( 0, std::memory_order_relaxed );
+						deferredVerifyHintLookups_.store( 0, std::memory_order_relaxed );
+						deferredVerifyHintHits_.store( 0, std::memory_order_relaxed );
+						deferredVerifyHintMisses_.store( 0, std::memory_order_relaxed );
+						deferredVerifyHintPromotions_.store( 0, std::memory_order_relaxed );
+						deferredVerifyHintPrunedExpired_.store( 0, std::memory_order_relaxed );
+						deferredVerifyHintPrunedCapacity_.store( 0, std::memory_order_relaxed );
+						hookLifecycleApplyActions_.store( 0, std::memory_order_relaxed );
+						hookLifecycleApplyErrors_.store( 0, std::memory_order_relaxed );
+						hookLifecycleResyncActions_.store( 0, std::memory_order_relaxed );
+						hookLifecycleResyncErrors_.store( 0, std::memory_order_relaxed );
+						hookLifecycleResyncSkipped_.store( 0, std::memory_order_relaxed );
+						hookLifecycleOneShotTriggers_.store( 0, std::memory_order_relaxed );
+						hookLifecycleOneShotActions_.store( 0, std::memory_order_relaxed );
+						hookLifecyclePeriodicSuppressed_.store( 0, std::memory_order_relaxed );
+						hookLifecycleStrictSuppressed_.store( 0, std::memory_order_relaxed );
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyRateMutex_ );
+							deferredVerifyLastRunByPage_.clear();
+						}
+						{
+							std::lock_guard<std::mutex> lock( deferredVerifyPolicyMutex_ );
+							deferredVerifyFamilyHintsByGfn_.clear();
+							deferredVerifyFamilyHintsNextGcMs_ = 0;
+						}
+						{
+							std::lock_guard<std::mutex> lock( hookLifecycleMutex_ );
+							hookLifecycleOneShotTriggeredFamilies_.clear();
+							hookLifecycleOneShotTriggeredAnchors_.clear();
+						}
+						bool rebuildHints = false;
+						{
+							std::lock_guard<std::mutex> guard( settings_.mutex_ );
+							rebuildHints = settings_.eptOpt_.enable || settings_.eptOpt_.deferredVerifyEnable;
+						}
+						if ( rebuildHints )
+							rebuildDeferredVerifyFamilyHintsFromRegistrations( false );
+
+						bdvmi::logger << bdvmi::INFO
+						              << "BDINT [ept-opt]: deferred verify/hook-lifecycle counters and caches reset"
+						              << std::flush;
 					} else if ( command == "rk_save_t0" ) {
 						// Backward-compatible wrapper: capture a clean T0 baseline and persist it using the
 						// new baseline format handled by introcore (!rk_bl_save/!rk_bl_load).
@@ -4043,6 +7200,7 @@ void IntrocoreManager::debugCommandsCallback()
 						              << "BDINT [rootkit-behavior]: policy_loaded=" << ( st.policyLoaded ? 1 : 0 )
 						              << " version=" << std::dec << st.policyVersion
 						              << " active_keys=" << std::dec << st.activeKeys
+						              << " evicted_keys=" << std::dec << st.evictedKeys
 						              << " pending_expired=" << std::dec << st.pendingExpiredKeys
 						              << " flush_sec=" << std::dec << st.flushIntervalSec
 						              << " max_entries=" << std::dec << st.maxEntries

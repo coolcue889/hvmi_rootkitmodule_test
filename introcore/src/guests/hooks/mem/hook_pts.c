@@ -1429,6 +1429,8 @@ IntHookPtsCreateEntry(
     pPt->Header.Context = NULL;
     pPt->Header.ParentHook = Parent;
     pPt->Header.HookType = hookTypePtsPt;
+    pPt->Header.EptOptFamily = 0;
+    pPt->Header.EptOptMode = 0;
 
     pPt->EntrySize = EntrySizeAndLevel & 0xFF;
     pPt->Level = EntrySizeAndLevel >> 8;
@@ -1620,6 +1622,8 @@ IntHookPtsSetHook(
     pPts->Header.ParentHook = Parent;
     pPts->Header.Context = Context;
     pPts->Header.HookType = hookTypePts;
+    pPts->Header.EptOptFamily = 0;
+    pPts->Header.EptOptMode = 0;
 
     pPts->Callback = Callback;
     pPts->VirtualAddress = VirtualAddress;

@@ -76,14 +76,16 @@ IntHookGvaEnableHooks(
     INTSTATUS status;
     DWORD crc;
 
-    status = IntHookGpaSetHook(NewGpaPage + Hook->Offset,
-                               Hook->Length,
-                               Hook->Header.EptHookType,
-                               Hook->Callback.Access,
-                               Hook->Header.Context,
-                               Hook,
-                               0,
-                               &Hook->GpaHook);
+    status = IntHookGpaSetHookEptOpt(NewGpaPage + Hook->Offset,
+                                     Hook->Length,
+                                     Hook->Header.EptHookType,
+                                     Hook->Callback.Access,
+                                     Hook->Header.Context,
+                                     Hook,
+                                     0,
+                                     Hook->Header.EptOptFamily,
+                                     Hook->Header.EptOptMode,
+                                     &Hook->GpaHook);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookGpaSetHook failed: 0x%08x\n", status);
@@ -423,6 +425,19 @@ IntHookGvaSetHook(
     pGvaHook->Header.ParentHook = ParentHook;
     pGvaHook->Header.HookType = hookTypeGva;
     pGvaHook->Header.EptHookType = Type;
+    pGvaHook->Header.EptOptFamily = 0;
+    pGvaHook->Header.EptOptMode = 0;
+
+    // Best-effort inherit EPT optimization tags from the parent hook (region/object wrappers may set them).
+    for (HOOK_HEADER *p = (HOOK_HEADER *)ParentHook; p != NULL; p = (HOOK_HEADER *)p->ParentHook)
+    {
+        if (p->EptOptFamily != 0)
+        {
+            pGvaHook->Header.EptOptFamily = p->EptOptFamily;
+            pGvaHook->Header.EptOptMode = p->EptOptMode;
+            break;
+        }
+    }
 
     if (Type == IG_EPT_HOOK_NONE)
     {

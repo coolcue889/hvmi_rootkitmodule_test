@@ -41,7 +41,7 @@ public:
 
 	// Callback for page faults
 	void handlePageFault( unsigned short vcpu, const bdvmi::Registers &regs, uint64_t physAddress,
-	                      uint64_t virtAddress, bool read, bool write, bool execute, bool inGpt,
+	                      uint64_t virtAddress, uint16_t view, bool read, bool write, bool execute, bool inGpt,
 	                      bdvmi::HVAction &action, bdvmi::EmulatorContext &emulatorCtx,
 	                      unsigned short &instructionLength ) override;
 
@@ -56,6 +56,11 @@ public:
 
 	void handleDescriptorAccess( unsigned short vcpu, const bdvmi::Registers &regs, unsigned int flags,
 	                             unsigned short &instructionLength, bdvmi::HVAction &hvAction ) override;
+
+	void handleDeferredVerify( uint16_t view, uint64_t gfn, uint32_t reason,
+	                           const bdvmi::DeferredVerifyContext &context ) override;
+
+	bool queryDeferredVerifyFamily( uint16_t view, uint64_t gfn, uint32_t access, uint32_t &family ) override;
 
 	void handleSessionOver( bdvmi::GuestState guestState ) override;
 

@@ -128,6 +128,21 @@ IntHookObjectCreate(
 }
 
 
+static INTSTATUS
+IntHookObjectHookRegionInternal(
+    _In_ void *Object,
+    _In_ QWORD Cr3,
+    _In_ QWORD Gla,
+    _In_ SIZE_T Length,
+    _In_ BYTE Type,
+    _In_ void *Callback,
+    _In_opt_ void *Context,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
+    _Out_opt_ HOOK_REGION_DESCRIPTOR **Region
+    );
+
 INTSTATUS
 IntHookObjectHookRegion(
     _In_ void *Object,
@@ -164,6 +179,64 @@ IntHookObjectHookRegion(
 /// @retval #INT_STATUS_INSUFFICIENT_RESOURCES If a memory allocation fails.
 ///
 {
+    return IntHookObjectHookRegionInternal(Object,
+                                          Cr3,
+                                          Gla,
+                                          Length,
+                                          Type,
+                                          Callback,
+                                          Context,
+                                          Flags,
+                                          0U,
+                                          0U,
+                                          Region);
+}
+
+
+INTSTATUS
+IntHookObjectHookRegionEptOpt(
+    _In_ void *Object,
+    _In_ QWORD Cr3,
+    _In_ QWORD Gla,
+    _In_ SIZE_T Length,
+    _In_ BYTE Type,
+    _In_ void *Callback,
+    _In_opt_ void *Context,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
+    _Out_opt_ HOOK_REGION_DESCRIPTOR **Region
+    )
+{
+    return IntHookObjectHookRegionInternal(Object,
+                                          Cr3,
+                                          Gla,
+                                          Length,
+                                          Type,
+                                          Callback,
+                                          Context,
+                                          Flags,
+                                          EptOptFamily,
+                                          EptOptMode,
+                                          Region);
+}
+
+
+static INTSTATUS
+IntHookObjectHookRegionInternal(
+    _In_ void *Object,
+    _In_ QWORD Cr3,
+    _In_ QWORD Gla,
+    _In_ SIZE_T Length,
+    _In_ BYTE Type,
+    _In_ void *Callback,
+    _In_opt_ void *Context,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
+    _Out_opt_ HOOK_REGION_DESCRIPTOR **Region
+    )
+{
     INTSTATUS status;
     HOOK_OBJECT_DESCRIPTOR *pObj;
     HOOK_REGION_DESCRIPTOR *pReg;
@@ -199,6 +272,8 @@ IntHookObjectHookRegion(
     pReg->Header.ParentHook = NULL;
     pReg->Header.HookType = hookTypeRegion;
     pReg->Header.EptHookType = Type;
+    pReg->Header.EptOptFamily = EptOptFamily;
+    pReg->Header.EptOptMode = EptOptMode;
 
     pReg->HookLength = Length;
     pReg->HookStart = Gla;

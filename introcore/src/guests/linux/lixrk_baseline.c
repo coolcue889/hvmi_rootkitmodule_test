@@ -17,18 +17,56 @@
 #include "crc32.h"
 #include "hook.h"
 #include "lixrootkit.h"
+#include "lixrk_evidence.h"
 #include "detours.h"
 #include "memcloak.h"
 #include "memtags.h"
+#include "lixeptopt.h"
+#include "glue.h"
 #include <stdio.h>
 #include <errno.h>
 #include <sys/stat.h>
 
 #define LIX_RK_POINTER_OFFSET_THRESHOLD   (1ull << 32)
+#define LIX_RK_EPT_OPT_INLINE_EXEC_OPEN_WINDOW_MS   200u
+#define LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS  100u
 // 对 sys_call_table 内容做简单的 CRC32，用于检测单独 entry 被 Hook。
 // 为了兼顾性能与覆盖度，当前仅对前 4KB 做校验（约 512 个 entry）。
 #define LIX_RK_SYSCALL_BYTES   4096u
 #define LIX_RK_SYSCALL_ENTRIES (LIX_RK_SYSCALL_BYTES / sizeof(QWORD))
+
+#define LIX_RK_EPT_OPT_FAMILY_INLINE_EXEC            1U
+#define LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS   2U
+#define LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS  7U
+#define LIX_RK_EPT_OPT_SOURCE_HOT_EXEC               1U
+#define LIX_RK_EPT_OPT_SOURCE_HOT_WRITE              2U
+#define LIX_RK_EPT_OPT_MODE_STRICT                   0U
+#define LIX_RK_EPT_OPT_MODE_ONE_SHOT                 1U
+#define LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY          2U
+#define LIX_RK_EPT_OPT_MODE_PERIODIC_ONLY            3U
+
+static void
+IntLixRkRequestEptOptOpenBestEffort(
+    _In_ QWORD Address,
+    _In_ BYTE AccessType,
+    _In_ DWORD Family,
+    _In_ DWORD Source,
+    _In_ DWORD WindowMs
+    );
+
+// EptOpt-tagged regions are auto-registered/unregistered by the GPA hook layer.
+#define LIX_RK_REGISTER_STATIC_WRITE_REGION(_region) UNREFERENCED_PARAMETER(_region)
+
+#define LIX_RK_REMOVE_STATIC_WRITE_REGION(_region)           \
+    do                                                       \
+    {                                                        \
+        INTSTATUS lixRkRemoveStatus =                        \
+            IntHookObjectRemoveRegion((_region), 0);         \
+        if (!INT_SUCCESS(lixRkRemoveStatus))                 \
+        {                                                    \
+            ERROR("[ERROR] IntHookObjectRemoveRegion failed: 0x%08x\n", lixRkRemoveStatus); \
+        }                                                    \
+    } while (0)
 
 // 记录 T0 时的 kernel 基址，用于跨 KASLR 重启进行“相对偏移”对比。
 static QWORD   gKernelBaseT0       = 0;
@@ -760,6 +798,7 @@ typedef struct _LIX_RK_CODE_ANCHOR_STATE
     // 用于进行行为跟踪。
     QWORD                       InlineTarget;      // 解析出的跳转目标 GVA (如有)
     HOOK_REGION_DESCRIPTOR     *InlineExecRegion;  // 对应的 EPT EXEC hook 区域 (如已设置)
+    QWORD                       InlineExecHookSetTick; // EXEC hook 安装时刻 (gGuest.TimerCalls)
     // 为了将函数前缀 hash 检测从纯周期扫描改为“事件驱动+兜底扫描”的混合模式,
     // 我们还会在函数前缀所在区域上设置一个 EPT WRITE hook, 一旦有写入发生就触发
     // 一次锚点检查。
@@ -774,75 +813,75 @@ static LIX_RK_CODE_ANCHOR_STATE gCodeAnchors[] =
     //
     // 权限提升相关
     //
-    { "func_commit_creds",        "commit_creds",         0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_prepare_kernel_cred", "prepare_kernel_cred",  0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_copy_creds",          "copy_creds",           0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_exit_creds",          "exit_creds",           0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_audit_alloc",         "audit_alloc",          0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_commit_creds",        "commit_creds",         0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_prepare_kernel_cred", "prepare_kernel_cred",  0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_copy_creds",          "copy_creds",           0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_exit_creds",          "exit_creds",           0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_audit_alloc",         "audit_alloc",          0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 
     //
     // 系统调用层
     //
-    { "func_sys_read",            "__x64_sys_read",       0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_sys_write",           "__x64_sys_write",      0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_sys_open",            "__x64_sys_open",       0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_sys_getdents",        "__x64_sys_getdents",   0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_sys_getdents64",      "__x64_sys_getdents64", 0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_sys_kill",            "__x64_sys_kill",       0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_sys_read",            "__x64_sys_read",       0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_sys_write",           "__x64_sys_write",      0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_sys_open",            "__x64_sys_open",       0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_sys_getdents",        "__x64_sys_getdents",   0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_sys_getdents64",      "__x64_sys_getdents64", 0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_sys_kill",            "__x64_sys_kill",       0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 
     //
     // VFS 内部实现
     //
-    { "func_vfs_read",            "vfs_read",             0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_vfs_write",           "vfs_write",            0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_iterate_dir",         "iterate_dir",          0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_filldir",             "filldir",              0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_vfs_statx",           "vfs_statx",            0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func___d_lookup",          "__d_lookup",           0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_fillonedir",          "fillonedir",           0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_filldir64",           "filldir64",            0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_vfs_read",            "vfs_read",             0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_vfs_write",           "vfs_write",            0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_iterate_dir",         "iterate_dir",          0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_filldir",             "filldir",              0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_vfs_statx",           "vfs_statx",            0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func___d_lookup",          "__d_lookup",           0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_fillonedir",          "fillonedir",           0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_filldir64",           "filldir64",            0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 
     //
     // 文件系统具体实现 (ext4 / procfs)
     //
-    { "func_ext4_readdir",        "ext4_readdir",         0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_dcache_readdir",      "dcache_readdir",       0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_proc_root_readdir",   "proc_root_readdir",    0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_proc_pid_readdir",    "proc_pid_readdir",     0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_ext4_readdir",        "ext4_readdir",         0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_dcache_readdir",      "dcache_readdir",       0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_proc_root_readdir",   "proc_root_readdir",    0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_proc_pid_readdir",    "proc_pid_readdir",     0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 
     //
     // 进程管理
     //
-    { "func_find_task_by_vpid",   "find_task_by_vpid",    0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_do_exit",             "do_exit",              0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_do_fork",             "_do_fork",             0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_next_tgid",           "next_tgid",            0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_find_task_by_vpid",   "find_task_by_vpid",    0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_do_exit",             "do_exit",              0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_do_fork",             "_do_fork",             0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_next_tgid",           "next_tgid",            0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 
     //
     // 模块/符号管理
     //
-    { "func_module_alloc",        "module_alloc",         0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_do_init_module",      "do_init_module",       0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_load_module",         "load_module",          0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_sys_delete_module",   "__x64_sys_delete_module", 0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_kallsyms_lookup_name","kallsyms_lookup_name", 0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_module_alloc",        "module_alloc",         0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_do_init_module",      "do_init_module",       0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_load_module",         "load_module",          0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_sys_delete_module",   "__x64_sys_delete_module", 0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_kallsyms_lookup_name","kallsyms_lookup_name", 0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 
     //
     // 网络/控制相关
     //
-    { "func_tcp4_seq_show",       "tcp4_seq_show",        0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_udp4_seq_show",       "udp4_seq_show",        0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_ip_rcv",              "ip_rcv",               0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_inet_ioctl",          "inet_ioctl",           0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_tcp4_seq_show",       "tcp4_seq_show",        0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_udp4_seq_show",       "udp4_seq_show",        0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_ip_rcv",              "ip_rcv",               0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_inet_ioctl",          "inet_ioctl",           0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
     // Netfilter 核心热路径 (用于补足“只 inline hook 现有 hook 函数本体/不改指针序列”的场景)。
-    { "func_nf_hook_slow",        "nf_hook_slow",         0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_ipt_do_table",        "ipt_do_table",         0, 0, 0, FALSE, 0, NULL, NULL, 0 },
-    { "func_nft_do_chain",        "nft_do_chain",         0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_nf_hook_slow",        "nf_hook_slow",         0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_ipt_do_table",        "ipt_do_table",         0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
+    { "func_nft_do_chain",        "nft_do_chain",         0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 
     //
     // 执行装载路径
     //
-    { "func_load_elf_binary",     "load_elf_binary",      0, 0, 0, FALSE, 0, NULL, NULL, 0 },
+    { "func_load_elf_binary",     "load_elf_binary",      0, 0, 0, FALSE, 0, NULL, 0, NULL, 0 },
 };
 
 static const DWORD gCodeAnchorsCount = (DWORD)(sizeof(gCodeAnchors) / sizeof(gCodeAnchors[0]));
@@ -1138,6 +1177,79 @@ static HOOK_REGION_DESCRIPTOR *gLixRkTcp6SeqOpsRegion      = NULL;
 static HOOK_REGION_DESCRIPTOR *gLixRkUdpSeqOpsRegion       = NULL;
 static HOOK_REGION_DESCRIPTOR *gLixRkUdp6SeqOpsRegion      = NULL;
 
+typedef struct _LIX_RK_ANCHOR_MONITOR_CONTROL
+{
+    const CHAR *AnchorName;
+    BOOLEAN Enabled;
+    HOOK_REGION_DESCRIPTOR **Region;
+} LIX_RK_ANCHOR_MONITOR_CONTROL;
+
+static LIX_RK_ANCHOR_MONITOR_CONTROL gLixRkAnchorMonitorControls[] =
+{
+    { "sys_call_table_hash", TRUE, &gLixRkSyscallTableRegion },
+    { "idt_int80", TRUE, &gLixRkIdtInt80Region },
+    { "idt_page_fault", TRUE, &gLixRkIdtPageFaultRegion },
+    { "idt_table_hash", TRUE, &gLixRkIdtTableRegion },
+    { "gdt_kernel_cs", TRUE, &gLixRkGdtKernelCsRegion },
+    { "lsm_hook_heads_hash", TRUE, &gLixRkLsmHeadsRegion },
+    { "nf_hooks_needed_hash", TRUE, &gLixRkNfHooksNeededRegion },
+    { "init_cred_hash", TRUE, &gLixRkInitCredRegion },
+    { "proc_modules_fops_hash", TRUE, &gLixRkProcModulesFopsRegion },
+    { "proc_root_fops_hash", TRUE, &gLixRkProcRootFopsRegion },
+    { "ext4_dir_fops_hash", TRUE, &gLixRkExt4DirFopsRegion },
+    { "proc_net_tcp4_seq_ops_hash", TRUE, &gLixRkTcp4SeqOpsRegion },
+    { "proc_net_tcp6_seq_ops_hash", TRUE, &gLixRkTcp6SeqOpsRegion },
+    { "proc_net_udp_seq_ops_hash", TRUE, &gLixRkUdpSeqOpsRegion },
+    { "proc_net_udp6_seq_ops_hash", TRUE, &gLixRkUdp6SeqOpsRegion },
+};
+
+static LIX_RK_ANCHOR_MONITOR_CONTROL *
+IntLixRkBaselineFindAnchorMonitorControl(
+    _In_opt_z_ const CHAR *AnchorName
+    )
+{
+    if (NULL == AnchorName || '\0' == AnchorName[0])
+    {
+        return NULL;
+    }
+
+    for (DWORD i = 0; i < ARRAYSIZE(gLixRkAnchorMonitorControls); i++)
+    {
+        if (0 == strcmp(gLixRkAnchorMonitorControls[i].AnchorName, AnchorName))
+        {
+            return &gLixRkAnchorMonitorControls[i];
+        }
+    }
+
+    return NULL;
+}
+
+static BOOLEAN
+IntLixRkBaselineIsAnchorMonitorEnabledInternal(
+    _In_opt_z_ const CHAR *AnchorName
+    )
+{
+    LIX_RK_ANCHOR_MONITOR_CONTROL *ctrl = IntLixRkBaselineFindAnchorMonitorControl(AnchorName);
+    if (NULL == ctrl)
+    {
+        // Unknown anchors are not monitor-managed and should keep legacy behavior.
+        return TRUE;
+    }
+
+    return ctrl->Enabled ? TRUE : FALSE;
+}
+
+static void
+IntLixRkBaselineResetAnchorMonitorControls(
+    void
+    )
+{
+    for (DWORD i = 0; i < ARRAYSIZE(gLixRkAnchorMonitorControls); i++)
+    {
+        gLixRkAnchorMonitorControls[i].Enabled = TRUE;
+    }
+}
+
 // 当前一次锚点检查的来源 & 可疑模块提示 (由 EPT/MSR 路径设置, 由 Anchor 事件消费)。
 static LIX_RK_CHECK_SOURCE   gLixRkCurrentCheckSource = lixRkCheckSourceUnknown;
 static const KERNEL_DRIVER  *gLixRkOriginatorDriver   = NULL;
@@ -1187,15 +1299,91 @@ static LIX_RK_MOD_TRUST_CHAIN gModChains[LIX_RK_MAX_MOD_TRUST_CHAINS];
 static DWORD                  gModChainCount;
 
 #define LIX_RK_TRUST_MAX_STATS   LIX_RK_MAX_MODIFIERS
-#define LIX_RK_TRUST_WINDOW_SEC  600u    // 10 min
-#define LIX_RK_TRUST_DOWN_HIGH   3u      // high events threshold
-#define LIX_RK_TRUST_UP_SEC      1800u   // 30 min
-#define LIX_RK_TRUST_PENDING_MAX 10u
-#define LIX_RK_TRUST_PENDING_DUP 2u
+// Runtime-tunable trust parameters (persisted in baseline.json as "trust_config").
+static DWORD   gLixRkTrustWindowSec        = 600u;  // 10 min
+static DWORD   gLixRkTrustDownHigh         = 3u;    // high events threshold
+static DWORD   gLixRkTrustUpSec            = 600u;  // 10 min (demo-friendly; adjust as needed)
+static DWORD   gLixRkTrustPendingMax       = 10u;
+static DWORD   gLixRkTrustPendingDup       = 2u;
+static DWORD   gLixRkTrustSymEnumHighStep  = 16u;
+static BOOLEAN gLixRkTrustAutoUpgradeBenign = TRUE;
 
-#define LIX_RK_TRUST_AUTO_UPGRADE_BENIGN  0u
+static void
+IntLixRkTrustResetConfigToDefaults(
+    void
+    )
+{
+    gLixRkTrustWindowSec        = 600u;
+    gLixRkTrustDownHigh         = 3u;
+    gLixRkTrustUpSec            = 600u;
+    gLixRkTrustPendingMax       = 10u;
+    gLixRkTrustPendingDup       = 2u;
+    gLixRkTrustSymEnumHighStep  = 16u;
+    gLixRkTrustAutoUpgradeBenign = TRUE;
+}
 
-#define LIX_RK_TRUST_SYMENUM_HIGH_STEP    16u
+void
+IntLixRkTrustGetConfig(
+    _Out_ LIX_RK_TRUST_CONFIG *Cfg
+    )
+{
+    if (NULL == Cfg)
+    {
+        return;
+    }
+
+    Cfg->WindowSec         = gLixRkTrustWindowSec;
+    Cfg->DownHigh          = gLixRkTrustDownHigh;
+    Cfg->UpSec             = gLixRkTrustUpSec;
+    Cfg->PendingMax        = gLixRkTrustPendingMax;
+    Cfg->PendingDup        = gLixRkTrustPendingDup;
+    Cfg->SymEnumHighStep   = gLixRkTrustSymEnumHighStep;
+    Cfg->AutoUpgradeBenign = gLixRkTrustAutoUpgradeBenign;
+}
+
+void
+IntLixRkTrustSetConfig(
+    _In_ const LIX_RK_TRUST_CONFIG *Cfg
+    )
+{
+    if (NULL == Cfg)
+    {
+        return;
+    }
+
+    // Clamp values to sane ranges; 0 is never meaningful for these parameters.
+    DWORD windowSec = Cfg->WindowSec;
+    if (windowSec < 1u) windowSec = 1u;
+    if (windowSec > 24u * 3600u) windowSec = 24u * 3600u;
+
+    DWORD downHigh = Cfg->DownHigh;
+    if (downHigh < 1u) downHigh = 1u;
+    if (downHigh > 64u) downHigh = 64u;
+
+    DWORD upSec = Cfg->UpSec;
+    if (upSec < 1u) upSec = 1u;
+    if (upSec > 7u * 24u * 3600u) upSec = 7u * 24u * 3600u;
+
+    DWORD pendingMax = Cfg->PendingMax;
+    if (pendingMax < 1u) pendingMax = 1u;
+    if (pendingMax > 4096u) pendingMax = 4096u;
+
+    DWORD pendingDup = Cfg->PendingDup;
+    if (pendingDup < 1u) pendingDup = 1u;
+    if (pendingDup > 4096u) pendingDup = 4096u;
+
+    DWORD symEnumStep = Cfg->SymEnumHighStep;
+    if (symEnumStep < 1u) symEnumStep = 1u;
+    if (symEnumStep > 4096u) symEnumStep = 4096u;
+
+    gLixRkTrustWindowSec        = windowSec;
+    gLixRkTrustDownHigh         = downHigh;
+    gLixRkTrustUpSec            = upSec;
+    gLixRkTrustPendingMax       = pendingMax;
+    gLixRkTrustPendingDup       = pendingDup;
+    gLixRkTrustSymEnumHighStep  = symEnumStep;
+    gLixRkTrustAutoUpgradeBenign = Cfg->AutoUpgradeBenign ? TRUE : FALSE;
+}
 
 typedef struct _LIX_RK_TRUST_STAT
 {
@@ -1204,7 +1392,16 @@ typedef struct _LIX_RK_TRUST_STAT
     DWORD   HighCount;
     DWORD   EventMask;
     DWORD   SymEnumCount;
+    DWORD   TracePatchCount;
+
+    // First time we saw this modifier (trust window start is sliding; this is absolute).
+    QWORD   FirstSeenTick;
+
+    // Last time a "high" trust event was observed (used by auto-upgrade logic).
     QWORD   LastHighTick;
+
+    // Last time any trust event was observed (debug/telemetry only).
+    QWORD   LastEventTick;
     BOOLEAN Valid;
 } LIX_RK_TRUST_STAT;
 
@@ -1451,6 +1648,14 @@ IntLixRkInitCredEptCallback(
     _Out_ INTRO_ACTION *Action
     );
 
+static INTSTATUS
+IntLixRkRuntimeOpsEptCallback(
+    _In_opt_ void *Context,
+    _In_ void *Hook,
+    _In_ QWORD Address,
+    _Out_ INTRO_ACTION *Action
+    );
+
 //
 // 动态锚点绑定辅助: 在运行时 (guest 初始化完成后) 解析某些仅依赖符号/结构的锚点,
 // 例如:
@@ -1516,9 +1721,11 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                 }
             }
 
-            if (NULL != gLixRkHookObject && NULL == gLixRkSyscallTableRegion)
+            if (NULL != gLixRkHookObject &&
+                IntLixRkBaselineIsAnchorMonitorEnabledInternal("sys_call_table_hash") &&
+                NULL == gLixRkSyscallTableRegion)
             {
-                INTSTATUS hstatus = IntHookObjectHookRegion(
+                INTSTATUS hstatus = IntHookObjectHookRegionEptOpt(
                     gLixRkHookObject,
                     0,
                     gSyscallTableBaseT0,
@@ -1527,6 +1734,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                     IntLixRkSyscallEptCallback,
                     NULL,
                     0,
+                    LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                    LIX_RK_EPT_OPT_MODE_STRICT,
                     &gLixRkSyscallTableRegion);
                 if (!INT_SUCCESS(hstatus))
                 {
@@ -1537,6 +1746,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                 {
                     LOG("[LIX-RK-BL] EPT write hook set on sys_call_table contents @0x%016llx (len=%u)\n",
                         gSyscallTableBaseT0, LIX_RK_SYSCALL_BYTES);
+                    LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkSyscallTableRegion);
                 }
             }
         }
@@ -1608,7 +1818,9 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                 if (NULL != gLixRkHookObject)
                 {
                     // IDT vector 0x80
-                    if (gIdtInt80HandlerValid && NULL == gLixRkIdtInt80Region)
+                    if (gIdtInt80HandlerValid &&
+                        IntLixRkBaselineIsAnchorMonitorEnabledInternal("idt_int80") &&
+                        NULL == gLixRkIdtInt80Region)
                     {
                         const DWORD vec = 0x80;
                         const QWORD lastByteOff = (QWORD)vec * idtDescSize + idtDescSize - 1;
@@ -1621,7 +1833,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                         else
                         {
                             const QWORD descGva = idtBase + (QWORD)vec * idtDescSize;
-                            INTSTATUS hstatus = IntHookObjectHookRegion(
+                            INTSTATUS hstatus = IntHookObjectHookRegionEptOpt(
                                 gLixRkHookObject,
                                 0,
                                 descGva,
@@ -1630,6 +1842,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                                 IntLixRkIdtEptCallback,
                                 (void *)"idt_int80",
                                 0,
+                                LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                                LIX_RK_EPT_OPT_MODE_STRICT,
                                 &gLixRkIdtInt80Region);
                             if (!INT_SUCCESS(hstatus))
                             {
@@ -1640,12 +1854,15 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                             else
                             {
                                 LOG("[LIX-RK-BL] EPT write hook set on idt_int80 desc @0x%016llx\n", descGva);
+                                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkIdtInt80Region);
                             }
                         }
                     }
 
                     // IDT vector 14/#PF
-                    if (gIdtPageFaultHandlerValid && NULL == gLixRkIdtPageFaultRegion)
+                    if (gIdtPageFaultHandlerValid &&
+                        IntLixRkBaselineIsAnchorMonitorEnabledInternal("idt_page_fault") &&
+                        NULL == gLixRkIdtPageFaultRegion)
                     {
                         const DWORD vec = 14;
                         const QWORD lastByteOff = (QWORD)vec * idtDescSize + idtDescSize - 1;
@@ -1658,7 +1875,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                         else
                         {
                             const QWORD descGva = idtBase + (QWORD)vec * idtDescSize;
-                            INTSTATUS hstatus = IntHookObjectHookRegion(
+                            INTSTATUS hstatus = IntHookObjectHookRegionEptOpt(
                                 gLixRkHookObject,
                                 0,
                                 descGva,
@@ -1667,6 +1884,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                                 IntLixRkIdtEptCallback,
                                 (void *)"idt_page_fault",
                                 0,
+                                LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                                LIX_RK_EPT_OPT_MODE_STRICT,
                                 &gLixRkIdtPageFaultRegion);
                             if (!INT_SUCCESS(hstatus))
                             {
@@ -1677,6 +1896,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                             else
                             {
                                 LOG("[LIX-RK-BL] EPT write hook set on idt_page_fault desc @0x%016llx\n", descGva);
+                                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkIdtPageFaultRegion);
                             }
                         }
                     }
@@ -1688,7 +1908,9 @@ IntLixRkBaselineEnsureRuntimeAnchors(
         // IDT 全表 hash 锚点的事件驱动触发：对整个 IDT 表范围安装 EPT WRITE hook。
         // 一旦任意 vector 的描述符被写入，将触发一次锚点检查（从而缩短检测延迟）。
         //
-        if (gLixRkAnchorsEnabled && gIdtTableHashValid && NULL == gLixRkIdtTableRegion)
+        if (gLixRkAnchorsEnabled && gIdtTableHashValid &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("idt_table_hash") &&
+            NULL == gLixRkIdtTableRegion)
         {
             QWORD idtBase = 0;
             WORD  idtLimit = 0;
@@ -1721,7 +1943,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
 
                     if (NULL != gLixRkHookObject)
                     {
-                        INTSTATUS hstatus = IntHookObjectHookRegion(
+                        INTSTATUS hstatus = IntHookObjectHookRegionEptOpt(
                             gLixRkHookObject,
                             0,
                             idtBase,
@@ -1730,6 +1952,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                             IntLixRkIdtEptCallback,
                             (void *)"idt_table_hash",
                             0,
+                            LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                            LIX_RK_EPT_OPT_MODE_STRICT,
                             &gLixRkIdtTableRegion);
                         if (!INT_SUCCESS(hstatus))
                         {
@@ -1741,6 +1965,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                         {
                             LOG("[LIX-RK-BL] EPT write hook set on IDT table @0x%016llx (len=%llu) for idt_table_hash\n",
                                 idtBase, idtLen);
+                            LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkIdtTableRegion);
                         }
                     }
                 }
@@ -1751,7 +1976,9 @@ IntLixRkBaselineEnsureRuntimeAnchors(
         // GDT 关键描述符锚点的事件驱动触发：对 __KERNEL_CS (selector=0x10) 对应的 8 字节描述符
         // 安装 EPT WRITE hook。这样在外部基线 !rk_bl_load 后也能通过“写事件”缩短检测延迟。
         //
-        if (gLixRkAnchorsEnabled && gGdtKernelCsDescValid && NULL == gLixRkGdtKernelCsRegion)
+        if (gLixRkAnchorsEnabled && gGdtKernelCsDescValid &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("gdt_kernel_cs") &&
+            NULL == gLixRkGdtKernelCsRegion)
         {
             QWORD gdtBase = 0;
             WORD  gdtLimit = 0;
@@ -1784,7 +2011,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
 
                 if (NULL != gLixRkHookObject)
                 {
-                    INTSTATUS hstatus = IntHookObjectHookRegion(
+                    INTSTATUS hstatus = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         descGva,
@@ -1793,6 +2020,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                         IntLixRkGdtKernelCsEptCallback,
                         (void *)"gdt_kernel_cs",
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkGdtKernelCsRegion);
                     if (!INT_SUCCESS(hstatus))
                     {
@@ -1804,6 +2033,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on gdt_kernel_cs desc @0x%016llx\n",
                             descGva);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkGdtKernelCsRegion);
                     }
                 }
             }
@@ -1989,7 +2219,9 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                 gLsmHookHeadsGva);
 
             // Enable event-driven detection: EPT WRITE hook on security_hook_heads region.
-            if (gLixRkAnchorsEnabled && NULL == gLixRkLsmHeadsRegion)
+            if (gLixRkAnchorsEnabled &&
+                IntLixRkBaselineIsAnchorMonitorEnabledInternal("lsm_hook_heads_hash") &&
+                NULL == gLixRkLsmHeadsRegion)
             {
                 INTSTATUS hstatus;
 
@@ -2006,7 +2238,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
 
                 if (NULL != gLixRkHookObject)
                 {
-                    hstatus = IntHookObjectHookRegion(
+                    hstatus = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gLsmHookHeadsGva,
@@ -2015,6 +2247,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                         IntLixRkLsmEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                         &gLixRkLsmHeadsRegion);
                     if (!INT_SUCCESS(hstatus))
                     {
@@ -2026,6 +2260,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on security_hook_heads @0x%016llx (len=%u)\n",
                             gLsmHookHeadsGva, LIX_RK_LSM_HEAD_BYTES);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkLsmHeadsRegion);
                     }
                 }
             }
@@ -2052,7 +2287,9 @@ IntLixRkBaselineEnsureRuntimeAnchors(
         }
     }
 
-    if (gLixRkAnchorsEnabled && gInitCredHashValid && 0 != gInitCredGva && NULL == gLixRkInitCredRegion)
+    if (gLixRkAnchorsEnabled && gInitCredHashValid && 0 != gInitCredGva &&
+        IntLixRkBaselineIsAnchorMonitorEnabledInternal("init_cred_hash") &&
+        NULL == gLixRkInitCredRegion)
     {
         DWORD credSize = LIX_FIELD(Cred, Sizeof);
         if (0 == credSize || credSize > PAGE_SIZE)
@@ -2077,7 +2314,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
 
             if (NULL != gLixRkHookObject)
             {
-                hstatus = IntHookObjectHookRegion(
+                hstatus = IntHookObjectHookRegionEptOpt(
                     gLixRkHookObject,
                     0,
                     gInitCredGva,
@@ -2086,6 +2323,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                     IntLixRkInitCredEptCallback,
                     NULL,
                     0,
+                    LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                    LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                     &gLixRkInitCredRegion);
                 if (!INT_SUCCESS(hstatus))
                 {
@@ -2096,6 +2335,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                 else
                 {
                     LOG("[LIX-RK-BL] EPT write hook set on init_cred @0x%016llx (len=%u)\n", gInitCredGva, credSize);
+                    LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkInitCredRegion);
                 }
             }
         }
@@ -2256,13 +2496,27 @@ IntLixRkBaselineEnsureRuntimeAnchors(
 
         // Helper: ensure we have a hook object when we need to install any EPT region.
         if (NULL == gLixRkHookObject &&
-            ( (gProcModulesFopsHashValid && 0 != gProcModulesFopsGva && NULL == gLixRkProcModulesFopsRegion) ||
-              (gProcRootFopsHashValid    && 0 != gProcRootFopsGva    && NULL == gLixRkProcRootFopsRegion)    ||
-              (gExt4DirFopsHashValid     && 0 != gExt4DirFopsGva     && NULL == gLixRkExt4DirFopsRegion)     ||
-              (gTcp4SeqOpsHashValid      && 0 != gTcp4SeqOpsGva      && NULL == gLixRkTcp4SeqOpsRegion)      ||
-              (gTcp6SeqOpsHashValid      && 0 != gTcp6SeqOpsGva      && NULL == gLixRkTcp6SeqOpsRegion)      ||
-              (gUdpSeqOpsHashValid       && 0 != gUdpSeqOpsGva       && NULL == gLixRkUdpSeqOpsRegion)       ||
-              (gUdp6SeqOpsHashValid      && 0 != gUdp6SeqOpsGva      && NULL == gLixRkUdp6SeqOpsRegion) ))
+            ( (gProcModulesFopsHashValid && 0 != gProcModulesFopsGva &&
+               IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_modules_fops_hash") &&
+               NULL == gLixRkProcModulesFopsRegion) ||
+              (gProcRootFopsHashValid    && 0 != gProcRootFopsGva &&
+               IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_root_fops_hash") &&
+               NULL == gLixRkProcRootFopsRegion) ||
+              (gExt4DirFopsHashValid     && 0 != gExt4DirFopsGva &&
+               IntLixRkBaselineIsAnchorMonitorEnabledInternal("ext4_dir_fops_hash") &&
+               NULL == gLixRkExt4DirFopsRegion) ||
+              (gTcp4SeqOpsHashValid      && 0 != gTcp4SeqOpsGva &&
+               IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_tcp4_seq_ops_hash") &&
+               NULL == gLixRkTcp4SeqOpsRegion) ||
+              (gTcp6SeqOpsHashValid      && 0 != gTcp6SeqOpsGva &&
+               IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_tcp6_seq_ops_hash") &&
+               NULL == gLixRkTcp6SeqOpsRegion) ||
+              (gUdpSeqOpsHashValid       && 0 != gUdpSeqOpsGva &&
+               IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_udp_seq_ops_hash") &&
+               NULL == gLixRkUdpSeqOpsRegion) ||
+              (gUdp6SeqOpsHashValid      && 0 != gUdp6SeqOpsGva &&
+               IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_udp6_seq_ops_hash") &&
+               NULL == gLixRkUdp6SeqOpsRegion) ))
         {
             hstatus = IntHookObjectCreate(introObjectTypeInternal, 0, (void **)&gLixRkHookObject);
             if (!INT_SUCCESS(hstatus))
@@ -2275,17 +2529,20 @@ IntLixRkBaselineEnsureRuntimeAnchors(
 
         // /proc/modules fops
         if (NULL != gLixRkHookObject && gProcModulesFopsHashValid && 0 != gProcModulesFopsGva &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_modules_fops_hash") &&
             NULL == gLixRkProcModulesFopsRegion)
         {
-            hstatus = IntHookObjectHookRegion(
+            hstatus = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gProcModulesFopsGva,
                 LIX_RK_FOPS_BYTES,
                 IG_EPT_HOOK_WRITE,
-                IntLixRkInitCredEptCallback,
+                IntLixRkRuntimeOpsEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                 &gLixRkProcModulesFopsRegion);
             if (!INT_SUCCESS(hstatus))
             {
@@ -2297,22 +2554,26 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on proc_modules_operations @0x%016llx (len=%u)\n",
                     gProcModulesFopsGva, LIX_RK_FOPS_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkProcModulesFopsRegion);
             }
         }
 
         // /proc root fops
         if (NULL != gLixRkHookObject && gProcRootFopsHashValid && 0 != gProcRootFopsGva &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_root_fops_hash") &&
             NULL == gLixRkProcRootFopsRegion)
         {
-            hstatus = IntHookObjectHookRegion(
+            hstatus = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gProcRootFopsGva,
                 LIX_RK_FOPS_BYTES,
                 IG_EPT_HOOK_WRITE,
-                IntLixRkInitCredEptCallback,
+                IntLixRkRuntimeOpsEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                 &gLixRkProcRootFopsRegion);
             if (!INT_SUCCESS(hstatus))
             {
@@ -2324,22 +2585,26 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on proc_root_operations @0x%016llx (len=%u)\n",
                     gProcRootFopsGva, LIX_RK_FOPS_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkProcRootFopsRegion);
             }
         }
 
         // ext4_dir_operations fops
         if (NULL != gLixRkHookObject && gExt4DirFopsHashValid && 0 != gExt4DirFopsGva &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("ext4_dir_fops_hash") &&
             NULL == gLixRkExt4DirFopsRegion)
         {
-            hstatus = IntHookObjectHookRegion(
+            hstatus = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gExt4DirFopsGva,
                 LIX_RK_FOPS_BYTES,
                 IG_EPT_HOOK_WRITE,
-                IntLixRkInitCredEptCallback,
+                IntLixRkRuntimeOpsEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                 &gLixRkExt4DirFopsRegion);
             if (!INT_SUCCESS(hstatus))
             {
@@ -2351,21 +2616,26 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on ext4_dir_operations @0x%016llx (len=%u)\n",
                     gExt4DirFopsGva, LIX_RK_FOPS_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkExt4DirFopsRegion);
             }
         }
 
         // tcp4_seq_ops
-        if (NULL != gLixRkHookObject && gTcp4SeqOpsHashValid && 0 != gTcp4SeqOpsGva && NULL == gLixRkTcp4SeqOpsRegion)
+        if (NULL != gLixRkHookObject && gTcp4SeqOpsHashValid && 0 != gTcp4SeqOpsGva &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_tcp4_seq_ops_hash") &&
+            NULL == gLixRkTcp4SeqOpsRegion)
         {
-            hstatus = IntHookObjectHookRegion(
+            hstatus = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gTcp4SeqOpsGva,
                 LIX_RK_SEQ_OPS_BYTES,
                 IG_EPT_HOOK_WRITE,
-                IntLixRkInitCredEptCallback,
+                IntLixRkRuntimeOpsEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                 &gLixRkTcp4SeqOpsRegion);
             if (!INT_SUCCESS(hstatus))
             {
@@ -2377,21 +2647,26 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on tcp4_seq_ops @0x%016llx (len=%u)\n",
                     gTcp4SeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkTcp4SeqOpsRegion);
             }
         }
 
         // tcp6_seq_ops
-        if (NULL != gLixRkHookObject && gTcp6SeqOpsHashValid && 0 != gTcp6SeqOpsGva && NULL == gLixRkTcp6SeqOpsRegion)
+        if (NULL != gLixRkHookObject && gTcp6SeqOpsHashValid && 0 != gTcp6SeqOpsGva &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_tcp6_seq_ops_hash") &&
+            NULL == gLixRkTcp6SeqOpsRegion)
         {
-            hstatus = IntHookObjectHookRegion(
+            hstatus = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gTcp6SeqOpsGva,
                 LIX_RK_SEQ_OPS_BYTES,
                 IG_EPT_HOOK_WRITE,
-                IntLixRkInitCredEptCallback,
+                IntLixRkRuntimeOpsEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                 &gLixRkTcp6SeqOpsRegion);
             if (!INT_SUCCESS(hstatus))
             {
@@ -2403,21 +2678,26 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on tcp6_seq_ops @0x%016llx (len=%u)\n",
                     gTcp6SeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkTcp6SeqOpsRegion);
             }
         }
 
         // udp_seq_ops
-        if (NULL != gLixRkHookObject && gUdpSeqOpsHashValid && 0 != gUdpSeqOpsGva && NULL == gLixRkUdpSeqOpsRegion)
+        if (NULL != gLixRkHookObject && gUdpSeqOpsHashValid && 0 != gUdpSeqOpsGva &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_udp_seq_ops_hash") &&
+            NULL == gLixRkUdpSeqOpsRegion)
         {
-            hstatus = IntHookObjectHookRegion(
+            hstatus = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gUdpSeqOpsGva,
                 LIX_RK_SEQ_OPS_BYTES,
                 IG_EPT_HOOK_WRITE,
-                IntLixRkInitCredEptCallback,
+                IntLixRkRuntimeOpsEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                 &gLixRkUdpSeqOpsRegion);
             if (!INT_SUCCESS(hstatus))
             {
@@ -2429,21 +2709,26 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on udp_seq_ops @0x%016llx (len=%u)\n",
                     gUdpSeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkUdpSeqOpsRegion);
             }
         }
 
         // udp6_seq_ops
-        if (NULL != gLixRkHookObject && gUdp6SeqOpsHashValid && 0 != gUdp6SeqOpsGva && NULL == gLixRkUdp6SeqOpsRegion)
+        if (NULL != gLixRkHookObject && gUdp6SeqOpsHashValid && 0 != gUdp6SeqOpsGva &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_udp6_seq_ops_hash") &&
+            NULL == gLixRkUdp6SeqOpsRegion)
         {
-            hstatus = IntHookObjectHookRegion(
+            hstatus = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gUdp6SeqOpsGva,
                 LIX_RK_SEQ_OPS_BYTES,
                 IG_EPT_HOOK_WRITE,
-                IntLixRkInitCredEptCallback,
+                IntLixRkRuntimeOpsEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                 &gLixRkUdp6SeqOpsRegion);
             if (!INT_SUCCESS(hstatus))
             {
@@ -2455,6 +2740,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on udp6_seq_ops @0x%016llx (len=%u)\n",
                     gUdp6SeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkUdp6SeqOpsRegion);
             }
         }
     }
@@ -2516,7 +2802,9 @@ IntLixRkBaselineEnsureRuntimeAnchors(
             // 若当前会话已启用静态锚点检测, 则一并为 nf_hooks_needed 安装 EPT WRITE hook,
             // 以便在 hook 配置变化时以事件驱动的方式触发一次检查并给出来源模块提示。
             //
-            if (gLixRkAnchorsEnabled && NULL == gLixRkNfHooksNeededRegion)
+            if (gLixRkAnchorsEnabled &&
+                IntLixRkBaselineIsAnchorMonitorEnabledInternal("nf_hooks_needed_hash") &&
+                NULL == gLixRkNfHooksNeededRegion)
             {
                 INTSTATUS hstatus;
 
@@ -2533,7 +2821,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
 
                 if (NULL != gLixRkHookObject)
                 {
-                    hstatus = IntHookObjectHookRegion(
+                    hstatus = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gNfHooksNeededGva,
@@ -2542,6 +2830,8 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                         IntLixRkNfHooksNeededEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
                         &gLixRkNfHooksNeededRegion);
                     if (!INT_SUCCESS(hstatus))
                     {
@@ -2553,6 +2843,7 @@ IntLixRkBaselineEnsureRuntimeAnchors(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on nf_hooks_needed @0x%016llx (len=%u)\n",
                             gNfHooksNeededGva, gNfHooksNeededBytes);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkNfHooksNeededRegion);
                     }
                 }
             }
@@ -2675,6 +2966,88 @@ IntLixRkBaselineGetOrCreateModifierForDriver(
     return mod;
 }
 
+//
+// Internal helper: attribute a behavior-only event to a user-space task.
+// This creates a synthetic "proc:<comm>:<pid>" modifier entry so the trust state
+// can evolve even when the kernel callsite resolves to vmlinux ("kernel").
+//
+static LIX_RK_MODIFIER *
+IntLixRkBaselineGetOrCreateModifierForTask(
+    _In_opt_ const LIX_TASK_OBJECT *Task
+    )
+{
+    if (NULL == Task)
+    {
+        return NULL;
+    }
+
+    // Prefer the stable process name/path (Task->ProcName) so repeated runs of the same tool share the same
+    // modifier entry/trust state. Fall back to Comm if ProcName is unavailable.
+    const char *srcName = NULL;
+    SIZE_T srcLen = 0;
+
+    if (NULL != Task->ProcName && 0 != Task->ProcNameLength)
+    {
+        srcName = Task->ProcName;
+        srcLen = Task->ProcNameLength;
+    }
+    else
+    {
+        srcName = Task->Comm;
+        srcLen = strnlen(Task->Comm, LIX_COMM_SIZE);
+    }
+
+    // Hash uses a larger buffer than the stored display name (32 bytes) to reduce accidental collisions.
+    char idBuf[128];
+    const SIZE_T prefixLen = 5; // "proc:"
+    memcpy(idBuf, "proc:", prefixLen);
+    if (srcLen > sizeof(idBuf) - prefixLen - 1)
+    {
+        srcLen = sizeof(idBuf) - prefixLen - 1;
+    }
+    if (0 != srcLen && NULL != srcName)
+    {
+        memcpy(idBuf + prefixLen, srcName, srcLen);
+    }
+    idBuf[prefixLen + srcLen] = '\0';
+
+    const DWORD nameHash = Crc32String(idBuf, INITIAL_CRC_VALUE);
+
+    for (DWORD i = 0; i < gModifierCount; i++)
+    {
+        LIX_RK_MODIFIER *mod = &gModifiers[i];
+
+        if (0 == mod->Id)
+        {
+            continue;
+        }
+
+        if (mod->NameHash == nameHash)
+        {
+            return mod;
+        }
+    }
+
+    if (gModifierCount >= LIX_RK_MAX_MODIFIERS)
+    {
+        return NULL;
+    }
+
+    LIX_RK_MODIFIER *mod = &gModifiers[gModifierCount];
+    memzero(mod, sizeof(*mod));
+
+    mod->Id         = ++gModifierNextId;
+    mod->NameHash   = nameHash;
+    mod->TrustState = lixRkModifierTrustMonitored;
+    mod->DiffCount  = 0;
+
+    strlcpy(mod->Name, idBuf, sizeof(mod->Name));
+
+    gModifierCount++;
+
+    return mod;
+}
+
 static BOOLEAN
 IntLixRkBaselineModifierHasTrustLinks(
     _In_ QWORD ModifierId
@@ -2724,6 +3097,55 @@ IntLixRkBaselineGetModifierInfoForDriver(
     return INT_STATUS_SUCCESS;
 }
 
+INTSTATUS
+IntLixRkBaselineGetModifierInfoForTask(
+    _In_opt_ const LIX_TASK_OBJECT *Task,
+    _Out_opt_ QWORD *ModifierId,
+    _Out_opt_ LIX_RK_MODIFIER_TRUST_STATE *TrustState,
+    _Out_opt_ BOOLEAN *HasTrustLinks
+    )
+{
+    const LIX_RK_MODIFIER *mod = IntLixRkBaselineGetOrCreateModifierForTask(Task);
+
+    if (NULL != ModifierId)
+    {
+        *ModifierId = (NULL != mod) ? mod->Id : 0;
+    }
+
+    if (NULL != TrustState)
+    {
+        *TrustState = (NULL != mod) ? mod->TrustState : lixRkModifierTrustUnknown;
+    }
+
+    if (NULL != HasTrustLinks)
+    {
+        *HasTrustLinks = (NULL != mod) ? IntLixRkBaselineModifierHasTrustLinks(mod->Id) : FALSE;
+    }
+
+    return INT_STATUS_SUCCESS;
+}
+
+//
+// Path A-min helper: best-effort OPEN request from introcore policy points.
+// If glue/API is unavailable, keep legacy behavior.
+//
+static void
+IntLixRkRequestEptOptOpenBestEffort(
+    _In_ QWORD Address,
+    _In_ BYTE AccessType,
+    _In_ DWORD Family,
+    _In_ DWORD Source,
+    _In_ DWORD WindowMs
+    )
+{
+    IntLixEptOptRequestOpenBestEffort(Address,
+                                      AccessType,
+                                      WindowMs,
+                                      Family,
+                                      Source,
+                                      "LIX-RK-BL");
+}
+
 //
 // EPT 写回调: 针对 IDT 关键向量描述符所在区域。一旦有写入发生, 说明 IDT 被修改。
 // 这里不阻断写入, 仅作为检测信号, 触发一次锚点检查。
@@ -2738,7 +3160,6 @@ IntLixRkIdtEptCallback(
 {
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Hook);
-    UNREFERENCED_PARAMETER(Address);
 
     if (NULL == Action)
     {
@@ -2746,6 +3167,12 @@ IntLixRkIdtEptCallback(
     }
 
     *Action = introGuestAllowed;
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
 
     if (!gLixRkAnchorsEnabled)
     {
@@ -2817,6 +3244,23 @@ IntLixRkBaselineRecordDiff(
         pDiff->ModuleNameHash = 0;
     }
 
+    // Best-effort context (only reliable for event-driven checks with a CpuContextHint).
+    if (gLixRkCurrentCheckCpuCtx.Valid)
+    {
+        pDiff->Cpu = gLixRkCurrentCheckCpuCtx.Cpu;
+        pDiff->Rip = gLixRkCurrentCheckCpuCtx.Rip;
+        pDiff->Cr3 = gLixRkCurrentCheckCpuCtx.Cr3;
+    }
+    else
+    {
+        pDiff->Cpu = 0;
+        pDiff->Rip = 0;
+        pDiff->Cr3 = 0;
+    }
+
+    // Optional call path digest is not available in the initial implementation.
+    pDiff->CtxDigest = 0;
+
     pDiff->ModifierId = (NULL != mod) ? mod->Id : 0;
 
     pDiff->OldValue = OldValue;
@@ -2848,7 +3292,6 @@ IntLixRkCodeEptCallback(
     )
 {
     UNREFERENCED_PARAMETER(Hook);
-    UNREFERENCED_PARAMETER(Address);
 
     if (NULL == Action)
     {
@@ -2857,6 +3300,12 @@ IntLixRkCodeEptCallback(
 
     // 不阻断写入, 仅作为检测信号。
     *Action = introGuestAllowed;
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
 
     if (!gLixRkAnchorsEnabled)
     {
@@ -2914,7 +3363,7 @@ IntLixRkCodeEptCallback(
                 0 == strcmp(anchor->AnchorName, "func_find_task_by_vpid") ||
                 0 == strcmp(anchor->AnchorName, "func_next_tgid"))
             {
-                IntLixRootkitRequestProcessCrossView();
+                IntLixRootkitRequestProcessCrossView(rkTriggerEptWrite);
             }
 
             //
@@ -2950,10 +3399,10 @@ IntLixRkCodeEptCallback(
                                           sizeof(modScope.Module.Name),
                                           (const char *)writerDrv->Name);
 
-                    IntLixRootkitRequestModuleCrossViewScoped(&modScope);
+                    IntLixRootkitRequestModuleCrossViewScoped(&modScope, rkTriggerEptWrite);
                 }
 
-                IntLixRootkitRequestKernelGhostCrossView();
+                IntLixRootkitRequestKernelGhostCrossView(rkTriggerEptWrite);
             }
         }
     }
@@ -3001,7 +3450,7 @@ IntLixRkEnsurePrologueWriteHook(
         }
     }
 
-    status = IntHookObjectHookRegion(
+    status = IntHookObjectHookRegionEptOpt(
         gLixRkHookObject,
         0,
         Anchor->FuncGva,
@@ -3010,6 +3459,8 @@ IntLixRkEnsurePrologueWriteHook(
         IntLixRkCodeEptCallback,
         Anchor,
         0,
+        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+        LIX_RK_EPT_OPT_MODE_STRICT,
         &Anchor->PrologueWriteRegion);
     if (!INT_SUCCESS(status))
     {
@@ -3057,6 +3508,49 @@ IntLixRkInlineExecCallback(
     if (NULL == anchor)
     {
         return INT_STATUS_INVALID_PARAMETER_1;
+    }
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_EXECUTE,
+                                        LIX_RK_EPT_OPT_FAMILY_INLINE_EXEC,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_EXEC,
+                                        LIX_RK_EPT_OPT_INLINE_EXEC_OPEN_WINDOW_MS);
+
+    const QWORD pageStart = (0 != anchor->InlineTarget) ? (anchor->InlineTarget & PAGE_MASK)
+                                                        : (gVcpu ? (gVcpu->Regs.Rip & PAGE_MASK) : 0);
+
+    //
+    // Helper: remove all inline EXEC hooks that target the same 4K page.
+    // This is important because EPT EXEC hooks are page-granular: if multiple inline targets land in the same
+    // trampoline page (common with ftrace/kprobe), keeping any hook on that page will keep generating VMEXITs
+    // even after the specific target hook is removed.
+    //
+    for (DWORD i = 0; i < gCodeAnchorsCount; i++)
+    {
+        LIX_RK_CODE_ANCHOR_STATE *a = &gCodeAnchors[i];
+
+        if (NULL == a->InlineExecRegion)
+        {
+            continue;
+        }
+
+        if (0 == a->InlineTarget)
+        {
+            continue;
+        }
+
+        if ((a->InlineTarget & PAGE_MASK) != pageStart)
+        {
+            continue;
+        }
+
+        INTSTATUS status = IntHookObjectRemoveRegion(&a->InlineExecRegion, 0);
+        if (!INT_SUCCESS(status))
+        {
+            ERROR("[ERROR] InlineHook: IntHookObjectRemoveRegion failed: 0x%08x\n", status);
+        }
+        a->InlineExecRegion = NULL;
+        a->InlineExecHookSetTick = 0;
     }
 
     //
@@ -3197,12 +3691,22 @@ IntLixRkInlineExecCallback(
         // 复用当前事件的 modifierId（若可用），便于后续在调度层做归因/统计。
         scope.ModifierId = pEvent->ModifierId;
 
-        const QWORD pageStart = anchor->InlineTarget & PAGE_MASK;
-        scope.KernelVa.Start  = pageStart;
-        scope.KernelVa.End    = pageStart + PAGE_SIZE;
+        const QWORD targetPageStart = anchor->InlineTarget & PAGE_MASK;
+        scope.KernelVa.Start  = targetPageStart;
+        scope.KernelVa.End    = targetPageStart + PAGE_SIZE;
 
-        IntLixRootkitRequestKernelGhostCrossViewScoped(&scope);
+        IntLixRootkitRequestKernelGhostCrossViewScoped(&scope, rkTriggerEptExec);
     }
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassBehavior,
+                         rkEvidenceValidBehavior,
+                         rkTriggerEptExec);
+    pEvent->Evidence.Behavior.Operation        = rkBehaviorInlineHookExec;
+    pEvent->Evidence.Behavior.CallerRip        = (pEvent->Header.CpuContext.Valid) ? pEvent->Header.CpuContext.Rip : 0;
+    pEvent->Evidence.Behavior.CallerModuleBase = (NULL != pOrigDrv) ? pOrigDrv->BaseVa : 0;
+    pEvent->Evidence.Behavior.Arg0             = anchor->FuncGva;
+    pEvent->Evidence.Behavior.Arg1             = anchor->InlineTarget;
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -3211,18 +3715,6 @@ IntLixRkInlineExecCallback(
     {
         WARNING("[WARNING] IntNotifyIntroEvent(introEventRootkitViolation/inline_hook_exec) failed: 0x%08x\n",
                 status);
-    }
-
-    //
-    // 性能考量:
-    // EPT EXEC hook 是页粒度的, 即使我们只关心某个跳转目标地址, 同页的其它代码执行
-    // 也会产生 VM-exit。为了避免长时间持有 EXEC hook 造成 guest 持续卡顿, 这里采用
-    // “一次性 EXEC 监控”策略：首次捕获到该 inline 目标被执行并上报事件后，立即拆除 hook。
-    //
-    if (NULL != anchor->InlineExecRegion && NULL != gLixRkHookObject)
-    {
-        IntHookObjectRemoveRegion(&anchor->InlineExecRegion, 0);
-        anchor->InlineExecRegion = NULL;
     }
 
     return INT_STATUS_SUCCESS;
@@ -3242,7 +3734,6 @@ IntLixRkSyscallEptCallback(
 {
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Hook);
-    UNREFERENCED_PARAMETER(Address);
 
     if (NULL == Action)
     {
@@ -3254,6 +3745,12 @@ IntLixRkSyscallEptCallback(
     // 同时, 尝试通过当前 RIP 解析出可疑模块, 后续在 AnchorTamper 事件中抄录为 Originator.Module。
     //
     *Action = introGuestAllowed;
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
 
     if (gLixRkAnchorsEnabled)
     {
@@ -3289,7 +3786,6 @@ IntLixRkLsmEptCallback(
 {
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Hook);
-    UNREFERENCED_PARAMETER(Address);
 
     if (NULL == Action)
     {
@@ -3298,6 +3794,12 @@ IntLixRkLsmEptCallback(
 
     // 对 LSM hook 表的写入当前阶段仅做监控, 不阻断。
     *Action = introGuestAllowed;
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
 
     if (!gLixRkAnchorsEnabled)
     {
@@ -3337,7 +3839,6 @@ IntLixRkNfHooksNeededEptCallback(
 {
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Hook);
-    UNREFERENCED_PARAMETER(Address);
 
     if (NULL == Action)
     {
@@ -3345,6 +3846,12 @@ IntLixRkNfHooksNeededEptCallback(
     }
 
     *Action = introGuestAllowed;
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
 
     if (!gLixRkAnchorsEnabled)
     {
@@ -3366,9 +3873,9 @@ IntLixRkNfHooksNeededEptCallback(
 }
 
 //
-// EPT 写回调: 针对若干只读静态数据锚点所在区域 (init_cred、关键 /proc fops、
-// /proc/net seq_ops 等)。一旦有写入发生, 说明对应的静态配置/接口被修改; 这里
-// 不阻断写入, 仅立即触发一次锚点检查, 将其视为高价值的策略级静态锚点。
+// EPT 写回调: 针对 init_cred 所在区域。该锚点仍保留后验复核,
+// 但会先跳过 usage/rcu 这类高频合法字段, 避免把引用计数更新直接放大成一次
+// 完整锚点检查。
 //
 static INTSTATUS
 IntLixRkInitCredEptCallback(
@@ -3387,11 +3894,6 @@ IntLixRkInitCredEptCallback(
     }
 
     *Action = introGuestAllowed;
-
-    if (!gLixRkAnchorsEnabled)
-    {
-        return INT_STATUS_SUCCESS;
-    }
 
     //
     // init_cred 结构内部包含 usage/rcu 等频繁变化的字段。为避免这些字段的合法写入
@@ -3429,6 +3931,65 @@ IntLixRkInitCredEptCallback(
                 }
             }
         }
+    }
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
+
+    if (!gLixRkAnchorsEnabled)
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    KERNEL_DRIVER *pDrv = IntDriverFindByAddress(gVcpu->Regs.Rip);
+
+    INTRO_CPUCTX cpuCtx;
+    memzero(&cpuCtx, sizeof(cpuCtx));
+    cpuCtx.Valid = TRUE;
+    cpuCtx.Rip   = gVcpu->Regs.Rip;
+    cpuCtx.Cr3   = gVcpu->Regs.Cr3;
+    cpuCtx.Cpu   = gVcpu->Index;
+
+    (void)IntLixRkBaselineCheckAnchorsSource(lixRkCheckSourceCodeEpt, pDrv, &cpuCtx);
+
+    return INT_STATUS_SUCCESS;
+}
+
+//
+// EPT 写回调: 针对运行期可被合法更新、同时又是 Rootkit 常见落点的静态接口锚点,
+// 例如 /proc fops、/proc/net seq_ops 等。此类页面默认转入 deferred-verify family,
+// 以便在保留窗口后复核线索的同时, 降低热点页长期停留在 strict 上的代价。
+//
+static INTSTATUS
+IntLixRkRuntimeOpsEptCallback(
+    _In_opt_ void *Context,
+    _In_ void *Hook,
+    _In_ QWORD Address,
+    _Out_ INTRO_ACTION *Action
+    )
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Hook);
+
+    if (NULL == Action)
+    {
+        return INT_STATUS_INVALID_PARAMETER_4;
+    }
+
+    *Action = introGuestAllowed;
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_RUNTIME_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
+
+    if (!gLixRkAnchorsEnabled)
+    {
+        return INT_STATUS_SUCCESS;
     }
 
     KERNEL_DRIVER *pDrv = IntDriverFindByAddress(gVcpu->Regs.Rip);
@@ -3556,7 +4117,6 @@ IntLixRkGdtKernelCsEptCallback(
 {
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Hook);
-    UNREFERENCED_PARAMETER(Address);
 
     if (NULL == Action)
     {
@@ -3564,6 +4124,12 @@ IntLixRkGdtKernelCsEptCallback(
     }
 
     *Action = introGuestAllowed;
+
+    IntLixRkRequestEptOptOpenBestEffort(Address,
+                                        IG_EPT_HOOK_WRITE,
+                                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                                        LIX_RK_EPT_OPT_SOURCE_HOT_WRITE,
+                                        LIX_RK_EPT_OPT_STATIC_WRITE_OPEN_WINDOW_MS);
 
     if (!gLixRkAnchorsEnabled)
     {
@@ -3591,6 +4157,8 @@ IntLixRkBaselineInit(
     void
     )
 {
+    IntLixRkBaselineResetAnchorMonitorControls();
+
     //
     // 初始化基线子系统的运行时状态。注意: 对于已经通过 !rk_bl_merge 加载过的
     // 外部 T0 基线 (例如 daemon 在 introspection 激活后立刻加载的 JSON 文件),
@@ -3821,6 +4389,9 @@ IntLixRkBaselineUninit(
     //
     // 当前仅存在少量标志位和基线值，反初始化阶段直接清零这些状态即可。
     //
+    IntLixRkTrustResetConfigToDefaults();
+    IntLixRkBaselineResetAnchorMonitorControls();
+
     gKernelBaseT0 = 0;
 
     gSyscallTableVarGva = 0;
@@ -3998,97 +4569,97 @@ IntLixRkBaselineUninit(
 
     if (NULL != gLixRkSyscallBaseRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkSyscallBaseRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkSyscallBaseRegion);
         gLixRkSyscallBaseRegion = NULL;
     }
 
     if (NULL != gLixRkSyscallTableRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkSyscallTableRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkSyscallTableRegion);
         gLixRkSyscallTableRegion = NULL;
     }
 
     if (NULL != gLixRkIdtInt80Region)
     {
-        IntHookObjectRemoveRegion(&gLixRkIdtInt80Region, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkIdtInt80Region);
         gLixRkIdtInt80Region = NULL;
     }
 
     if (NULL != gLixRkIdtPageFaultRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkIdtPageFaultRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkIdtPageFaultRegion);
         gLixRkIdtPageFaultRegion = NULL;
     }
 
     if (NULL != gLixRkIdtTableRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkIdtTableRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkIdtTableRegion);
         gLixRkIdtTableRegion = NULL;
     }
 
     if (NULL != gLixRkLsmHeadsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkLsmHeadsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkLsmHeadsRegion);
         gLixRkLsmHeadsRegion = NULL;
     }
 
     if (NULL != gLixRkGdtKernelCsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkGdtKernelCsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkGdtKernelCsRegion);
         gLixRkGdtKernelCsRegion = NULL;
     }
 
     if (NULL != gLixRkNfHooksNeededRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkNfHooksNeededRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkNfHooksNeededRegion);
         gLixRkNfHooksNeededRegion = NULL;
     }
 
     if (NULL != gLixRkInitCredRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkInitCredRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkInitCredRegion);
         gLixRkInitCredRegion = NULL;
     }
 
     if (NULL != gLixRkProcModulesFopsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkProcModulesFopsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkProcModulesFopsRegion);
         gLixRkProcModulesFopsRegion = NULL;
     }
 
     if (NULL != gLixRkProcRootFopsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkProcRootFopsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkProcRootFopsRegion);
         gLixRkProcRootFopsRegion = NULL;
     }
 
     if (NULL != gLixRkExt4DirFopsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkExt4DirFopsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkExt4DirFopsRegion);
         gLixRkExt4DirFopsRegion = NULL;
     }
 
     if (NULL != gLixRkTcp4SeqOpsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkTcp4SeqOpsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkTcp4SeqOpsRegion);
         gLixRkTcp4SeqOpsRegion = NULL;
     }
 
     if (NULL != gLixRkTcp6SeqOpsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkTcp6SeqOpsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkTcp6SeqOpsRegion);
         gLixRkTcp6SeqOpsRegion = NULL;
     }
 
     if (NULL != gLixRkUdpSeqOpsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkUdpSeqOpsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkUdpSeqOpsRegion);
         gLixRkUdpSeqOpsRegion = NULL;
     }
 
     if (NULL != gLixRkUdp6SeqOpsRegion)
     {
-        IntHookObjectRemoveRegion(&gLixRkUdp6SeqOpsRegion, 0);
+        LIX_RK_REMOVE_STATIC_WRITE_REGION(&gLixRkUdp6SeqOpsRegion);
         gLixRkUdp6SeqOpsRegion = NULL;
     }
 
@@ -4101,13 +4672,21 @@ IntLixRkBaselineUninit(
         {
             if (NULL != gCodeAnchors[i].InlineExecRegion)
             {
-                IntHookObjectRemoveRegion(&gCodeAnchors[i].InlineExecRegion, 0);
+                INTSTATUS status = IntHookObjectRemoveRegion(&gCodeAnchors[i].InlineExecRegion, 0);
+                if (!INT_SUCCESS(status))
+                {
+                    ERROR("[ERROR] IntHookObjectRemoveRegion failed for inline exec hook: 0x%08x\n", status);
+                }
                 gCodeAnchors[i].InlineExecRegion = NULL;
             }
 
             if (NULL != gCodeAnchors[i].PrologueWriteRegion)
             {
-                IntHookObjectRemoveRegion(&gCodeAnchors[i].PrologueWriteRegion, 0);
+                INTSTATUS status = IntHookObjectRemoveRegion(&gCodeAnchors[i].PrologueWriteRegion, 0);
+                if (!INT_SUCCESS(status))
+                {
+                    ERROR("[ERROR] IntHookObjectRemoveRegion failed for prologue write hook: 0x%08x\n", status);
+                }
                 gCodeAnchors[i].PrologueWriteRegion = NULL;
             }
         }
@@ -4250,6 +4829,61 @@ IntLixRkBaselineSendAnchorAlert(
         }
     }
 
+
+    //
+    // P0-3: 当 /proc 相关接口完整性被破坏时, 自动请求一次“地面真相”交叉视图复核,
+    // 以形成更强的证据闭环:
+    //  - RK-PROC-CV4-MODULES: /proc/modules 可能被伪造 -> 触发模块/进程/连接视图;
+    //  - RK-FS-CV5-PROC-ROOT: /proc 根目录可能被过滤 -> 触发进程/模块/连接视图;
+    //  - RK-NET-CV6-PROC-NET: /proc/net 可能被伪造 -> 触发连接/模块/进程视图.
+    //
+    // 注意: 这里仅设置 pending 标志, 真正扫描由 IntLixRootkitPeriodicCheck 消费执行,
+    // 避免在 EPT 回调/锚点检查路径中引入重型开销。
+    //
+    if (0 == strcmp(ruleId, "RK-PROC-CV4-MODULES") ||
+        0 == strcmp(ruleId, "RK-FS-CV5-PROC-ROOT") ||
+        0 == strcmp(ruleId, "RK-NET-CV6-PROC-NET"))
+    {
+        if (IntLixRootkitIsInitialized())
+        {
+            DWORD reqFlags = 0;
+            switch (gLixRkCurrentCheckSource)
+            {
+            case lixRkCheckSourcePeriodic:
+                reqFlags = rkTriggerPeriodic;
+                break;
+            case lixRkCheckSourceSyscallEpt:
+            case lixRkCheckSourceCodeEpt:
+                reqFlags = rkTriggerEptWrite;
+                break;
+            case lixRkCheckSourceLstarMsr:
+                reqFlags = rkTriggerMsrWrite;
+                break;
+            case lixRkCheckSourceUnknown:
+            default:
+                reqFlags = 0;
+                break;
+            }
+
+            IntLixRootkitRequestProcessCrossView(reqFlags);
+            IntLixRootkitRequestModuleCrossView(reqFlags);
+
+            if (IntLixRootkitIsSocketCvEnabled())
+            {
+                IntLixRootkitRequestSocketCrossView(reqFlags);
+            }
+            else
+            {
+                IntLixRootkitRequestSocketTruthSnapshot(reqFlags);
+            }
+
+            const BOOLEAN socketCv = IntLixRootkitIsSocketCvEnabled();
+            LOG("[LIX-RK-BL] Procfs integrity alert '%s' -> request CV: proc=1 module=1 socket_cv=%u socket_truth=%u\n",
+                ruleId,
+                socketCv ? 1u : 0u,
+                socketCv ? 0u : 1u);
+        }
+    }
     // 规则名直接使用锚点名，便于在 daemon 侧做归类与持久化; RuleId 则根据来源/语义设置。
     strncpy(pEvent->RuleId, ruleId, sizeof(pEvent->RuleId) - 1);
     strncpy(pEvent->RuleName, AnchorName, sizeof(pEvent->RuleName) - 1);
@@ -4311,6 +4945,82 @@ IntLixRkBaselineSendAnchorAlert(
         pEvent->ModifierTrust = mod->TrustState;
         strlcpy(pEvent->ModifierName, mod->Name, sizeof(pEvent->ModifierName));
     }
+
+    DWORD triggerFlags = 0;
+    switch (gLixRkCurrentCheckSource)
+    {
+    case lixRkCheckSourcePeriodic:
+        triggerFlags = rkTriggerPeriodic;
+        break;
+    case lixRkCheckSourceSyscallEpt:
+    case lixRkCheckSourceCodeEpt:
+        triggerFlags = rkTriggerEptWrite;
+        break;
+    case lixRkCheckSourceLstarMsr:
+        triggerFlags = rkTriggerMsrWrite;
+        break;
+    case lixRkCheckSourceUnknown:
+    default:
+        triggerFlags = 0;
+        break;
+    }
+
+    DWORD valueType = rkAnchorValueQword;
+    DWORD hashType  = rkHashTypeUnknown;
+    if (NULL != AnchorName && NULL != strstr(AnchorName, "hash"))
+    {
+        valueType = rkAnchorValueCrc32;
+        hashType  = rkHashTypeCrc32;
+    }
+
+    QWORD objectGva = 0;
+    if (0 == strcmp(AnchorName, "proc_modules_fops_hash"))
+    {
+        objectGva = gProcModulesFopsGva;
+    }
+    else if (0 == strcmp(AnchorName, "proc_root_fops_hash"))
+    {
+        objectGva = gProcRootFopsGva;
+    }
+    else if (0 == strcmp(AnchorName, "ext4_dir_fops_hash"))
+    {
+        objectGva = gExt4DirFopsGva;
+    }
+    else if (0 == strcmp(AnchorName, "proc_net_tcp4_seq_ops_hash"))
+    {
+        objectGva = gTcp4SeqOpsGva;
+    }
+    else if (0 == strcmp(AnchorName, "proc_net_tcp6_seq_ops_hash"))
+    {
+        objectGva = gTcp6SeqOpsGva;
+    }
+    else if (0 == strcmp(AnchorName, "proc_net_udp_seq_ops_hash"))
+    {
+        objectGva = gUdpSeqOpsGva;
+    }
+    else if (0 == strcmp(AnchorName, "proc_net_udp6_seq_ops_hash"))
+    {
+        objectGva = gUdp6SeqOpsGva;
+    }
+    else if (0 == strcmp(AnchorName, "sys_call_table_hash"))
+    {
+        objectGva = gSyscallTableBaseT0;
+    }
+    else if (0 == strcmp(AnchorName, "init_cred_hash"))
+    {
+        objectGva = gInitCredGva;
+    }
+
+    IntLixRkEvidenceInit(pEvent,
+                         rkEvidenceClassAnchor,
+                         rkEvidenceValidAnchor,
+                         triggerFlags);
+    pEvent->Evidence.Anchor.ValueType     = valueType;
+    pEvent->Evidence.Anchor.HashType      = hashType;
+    pEvent->Evidence.Anchor.HashSize      = 0;
+    pEvent->Evidence.Anchor.ObjectGva     = objectGva;
+    pEvent->Evidence.Anchor.BaselineValue = OldValue;
+    pEvent->Evidence.Anchor.CurrentValue  = NewValue;
 
     INTSTATUS status = IntNotifyIntroEvent(introEventRootkitViolation,
                                            pEvent,
@@ -4404,6 +5114,84 @@ IntLixRkInstallInlineExecHook(
     // 记录目标地址, 方便后续调试。
     Anchor->InlineTarget = target;
     Anchor->InlineExecLastReportedTarget = 0;
+    Anchor->InlineExecHookSetTick = 0;
+
+    //
+    // 风暴抑制 (shared trampoline page):
+    // 在真实系统中, ftrace/kprobe 等合法机制可能将多个函数前缀同时 patch 到同一个
+    // module_alloc trampoline page (例如 0xffffffffc0xxxx000)。EPT EXEC hook 是页粒度的,
+    // 只要该页上还存在任意一个 hook, 该页的所有执行都会触发 VMEXIT。若我们在同一页上
+    // 安装多个 “1-byte 区域 hook”, 一旦其中某个 hook 被触发并移除, 后续对该地址的执行
+    // 仍会因该页上其它 hook 而持续 VMEXIT, 造成 pipe/AF_UNIX/TCP latency 等微基准项的
+    // 极端退化。
+    //
+    // 因此: 当检测到同一 4K 页上存在 >=2 个 inline target 时, 直接放弃对该页的 EXEC 行为跟踪,
+    // 并清理该页上已存在的 inline EXEC hooks, 避免长期驻留造成 VMEXIT storm。
+    //
+    const QWORD targetPage = target & PAGE_MASK;
+    DWORD samePageTargets = 0;
+    for (DWORD i = 0; i < gCodeAnchorsCount; i++)
+    {
+        if (0 == gCodeAnchors[i].InlineTarget)
+        {
+            continue;
+        }
+
+        if ((gCodeAnchors[i].InlineTarget & PAGE_MASK) == targetPage)
+        {
+            samePageTargets++;
+            if (samePageTargets >= 2)
+            {
+                break;
+            }
+        }
+    }
+
+    if (samePageTargets >= 2)
+    {
+        LOG("[LIX-RK-BL] InlineHook: %s inline targets share trampoline page 0x%016llx; skip EXEC tracking (target=0x%016llx)\n",
+            Anchor->AnchorName, targetPage, target);
+
+        for (DWORD i = 0; i < gCodeAnchorsCount; i++)
+        {
+            LIX_RK_CODE_ANCHOR_STATE *a = &gCodeAnchors[i];
+
+            if (NULL == a->InlineExecRegion || 0 == a->InlineTarget)
+            {
+                continue;
+            }
+
+            if ((a->InlineTarget & PAGE_MASK) != targetPage)
+            {
+                continue;
+            }
+
+            INTSTATUS removeStatus = IntHookObjectRemoveRegion(&a->InlineExecRegion, 0);
+            if (!INT_SUCCESS(removeStatus))
+            {
+                ERROR("[ERROR] InlineHook: IntHookObjectRemoveRegion failed: 0x%08x\n", removeStatus);
+            }
+            a->InlineExecRegion = NULL;
+            a->InlineExecHookSetTick = 0;
+        }
+
+        return INT_STATUS_NOT_NEEDED_HINT;
+    }
+
+    //
+    // 性能保护: EPT EXEC hook 是页粒度的, 若 target 落在内核 image 内, 同页的其它热路径
+    // (pipe/AF_UNIX/TCP latency 往往会命中 vfs_read/pipe_* /unix_stream_* /schedule 等)
+    // 将持续触发 VM-exit。大多数 rootkit 的 inline target 位于模块区; 因此这里跳过
+    // “落在内核 image 内”的 target，仅保留模块区 target 的 EXEC 追踪。
+    //
+    if (0 != gGuest.KernelVa && 0 != gGuest.KernelSize &&
+        target >= gGuest.KernelVa &&
+        target < (gGuest.KernelVa + (QWORD)gGuest.KernelSize))
+    {
+        LOG("[LIX-RK-BL] InlineHook: %s jump target=0x%016llx is inside kernel image; skip EXEC hook.\n",
+            Anchor->AnchorName, target);
+        return INT_STATUS_NOT_NEEDED_HINT;
+    }
 
     if (NULL == gLixRkHookObject)
     {
@@ -4419,7 +5207,7 @@ IntLixRkInstallInlineExecHook(
     // 为了最小侵入性, 我们仅设置一个 EXEC hook, 回调中目前不做阻断, 仅依赖
     // 通用的 EPT 事件路径 (若将来扩展专用回调, 可在此处替换)。
     //
-    status = IntHookObjectHookRegion(
+    status = IntHookObjectHookRegionEptOpt(
         gLixRkHookObject,
         0,
         target,
@@ -4428,6 +5216,8 @@ IntLixRkInstallInlineExecHook(
         IntLixRkInlineExecCallback,   // 专用 inline hook EXEC 行为记录回调
         Anchor,
         0,
+        LIX_RK_EPT_OPT_FAMILY_INLINE_EXEC,
+        LIX_RK_EPT_OPT_MODE_DEFERRED_VERIFY,
         &Anchor->InlineExecRegion);
     if (!INT_SUCCESS(status))
     {
@@ -4439,6 +5229,8 @@ IntLixRkInstallInlineExecHook(
 
     LOG("[LIX-RK-BL] InlineHook: %s jump target=0x%016llx hooked for EXEC.\n",
         Anchor->AnchorName, target);
+
+    Anchor->InlineExecHookSetTick = gGuest.TimerCalls;
 
     return INT_STATUS_SUCCESS;
 }
@@ -4510,9 +5302,11 @@ IntLixRkBaselineCaptureT0(
             }
         }
 
-        if (NULL != gLixRkHookObject && NULL == gLixRkSyscallTableRegion)
+        if (NULL != gLixRkHookObject &&
+            IntLixRkBaselineIsAnchorMonitorEnabledInternal("sys_call_table_hash") &&
+            NULL == gLixRkSyscallTableRegion)
         {
-            status = IntHookObjectHookRegion(
+            status = IntHookObjectHookRegionEptOpt(
                 gLixRkHookObject,
                 0,
                 gSyscallTableBaseT0,
@@ -4521,6 +5315,8 @@ IntLixRkBaselineCaptureT0(
                 IntLixRkSyscallEptCallback,
                 NULL,
                 0,
+                LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                LIX_RK_EPT_OPT_MODE_STRICT,
                 &gLixRkSyscallTableRegion);
             if (!INT_SUCCESS(status))
             {
@@ -4532,6 +5328,7 @@ IntLixRkBaselineCaptureT0(
             {
                 LOG("[LIX-RK-BL] EPT write hook set on sys_call_table contents @0x%016llx (len=%u)\n",
                     gSyscallTableBaseT0, LIX_RK_SYSCALL_BYTES);
+                LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkSyscallTableRegion);
             }
         }
 #endif // LIX_RK_ENABLE_SYSCALL_EPT_HOOKS
@@ -4662,9 +5459,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkGdtKernelCsRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("gdt_kernel_cs") &&
+                    NULL == gLixRkGdtKernelCsRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gGdtKernelCsDescGva,
@@ -4673,6 +5472,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkGdtKernelCsEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkGdtKernelCsRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -4684,6 +5485,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on gdt_kernel_cs desc @0x%016llx\n",
                             gGdtKernelCsDescGva);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkGdtKernelCsRegion);
                     }
                 }
             }
@@ -4740,9 +5542,11 @@ IntLixRkBaselineCaptureT0(
                 }
             }
 
-            if (NULL != gLixRkHookObject && NULL == gLixRkLsmHeadsRegion)
+            if (NULL != gLixRkHookObject &&
+                IntLixRkBaselineIsAnchorMonitorEnabledInternal("lsm_hook_heads_hash") &&
+                NULL == gLixRkLsmHeadsRegion)
             {
-                status = IntHookObjectHookRegion(
+                status = IntHookObjectHookRegionEptOpt(
                     gLixRkHookObject,
                     0,
                     gLsmHookHeadsGva,
@@ -4751,6 +5555,8 @@ IntLixRkBaselineCaptureT0(
                     IntLixRkLsmEptCallback,
                     NULL,
                     0,
+                    LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                    LIX_RK_EPT_OPT_MODE_STRICT,
                     &gLixRkLsmHeadsRegion);
                 if (!INT_SUCCESS(status))
                 {
@@ -4762,6 +5568,7 @@ IntLixRkBaselineCaptureT0(
                 {
                     LOG("[LIX-RK-BL] EPT write hook set on security_hook_heads @0x%016llx (len=%u)\n",
                         gLsmHookHeadsGva, LIX_RK_LSM_HEAD_BYTES);
+                    LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkLsmHeadsRegion);
                 }
             }
         }
@@ -4846,9 +5653,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkNfHooksNeededRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("nf_hooks_needed_hash") &&
+                    NULL == gLixRkNfHooksNeededRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gNfHooksNeededGva,
@@ -4857,6 +5666,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkNfHooksNeededEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkNfHooksNeededRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -4868,6 +5679,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on nf_hooks_needed @0x%016llx (len=%u)\n",
                             gNfHooksNeededGva, gNfHooksNeededBytes);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkNfHooksNeededRegion);
                     }
                 }
             }
@@ -4924,9 +5736,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkInitCredRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("init_cred_hash") &&
+                    NULL == gLixRkInitCredRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gInitCredGva,
@@ -4935,6 +5749,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkInitCredEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkInitCredRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -4946,6 +5762,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on init_cred @0x%016llx (len=%u)\n",
                             gInitCredGva, credSize);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkInitCredRegion);
                     }
                 }
             }
@@ -5194,9 +6011,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkProcModulesFopsRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_modules_fops_hash") &&
+                    NULL == gLixRkProcModulesFopsRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gProcModulesFopsGva,
@@ -5205,6 +6024,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkInitCredEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkProcModulesFopsRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -5216,6 +6037,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on proc_modules_operations @0x%016llx (len=%u)\n",
                             gProcModulesFopsGva, LIX_RK_FOPS_BYTES);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkProcModulesFopsRegion);
                     }
                 }
             }
@@ -5262,9 +6084,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkProcRootFopsRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_root_fops_hash") &&
+                    NULL == gLixRkProcRootFopsRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gProcRootFopsGva,
@@ -5273,6 +6097,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkInitCredEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkProcRootFopsRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -5284,6 +6110,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on proc_root_operations @0x%016llx (len=%u)\n",
                             gProcRootFopsGva, LIX_RK_FOPS_BYTES);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkProcRootFopsRegion);
                     }
                 }
             }
@@ -5330,9 +6157,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkTcp4SeqOpsRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_tcp4_seq_ops_hash") &&
+                    NULL == gLixRkTcp4SeqOpsRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gTcp4SeqOpsGva,
@@ -5341,6 +6170,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkInitCredEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkTcp4SeqOpsRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -5352,6 +6183,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on tcp4_seq_ops @0x%016llx (len=%u)\n",
                             gTcp4SeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkTcp4SeqOpsRegion);
                     }
                 }
             }
@@ -5398,9 +6230,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkTcp6SeqOpsRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_tcp6_seq_ops_hash") &&
+                    NULL == gLixRkTcp6SeqOpsRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gTcp6SeqOpsGva,
@@ -5409,6 +6243,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkInitCredEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkTcp6SeqOpsRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -5420,6 +6256,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on tcp6_seq_ops @0x%016llx (len=%u)\n",
                             gTcp6SeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkTcp6SeqOpsRegion);
                     }
                 }
             }
@@ -5466,9 +6303,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkUdpSeqOpsRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_udp_seq_ops_hash") &&
+                    NULL == gLixRkUdpSeqOpsRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gUdpSeqOpsGva,
@@ -5477,6 +6316,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkInitCredEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkUdpSeqOpsRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -5488,6 +6329,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on udp_seq_ops @0x%016llx (len=%u)\n",
                             gUdpSeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkUdpSeqOpsRegion);
                     }
                 }
             }
@@ -5534,9 +6376,11 @@ IntLixRkBaselineCaptureT0(
                     }
                 }
 
-                if (NULL != gLixRkHookObject && NULL == gLixRkUdp6SeqOpsRegion)
+                if (NULL != gLixRkHookObject &&
+                    IntLixRkBaselineIsAnchorMonitorEnabledInternal("proc_net_udp6_seq_ops_hash") &&
+                    NULL == gLixRkUdp6SeqOpsRegion)
                 {
-                    status = IntHookObjectHookRegion(
+                    status = IntHookObjectHookRegionEptOpt(
                         gLixRkHookObject,
                         0,
                         gUdp6SeqOpsGva,
@@ -5545,6 +6389,8 @@ IntLixRkBaselineCaptureT0(
                         IntLixRkInitCredEptCallback,
                         NULL,
                         0,
+                        LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                        LIX_RK_EPT_OPT_MODE_STRICT,
                         &gLixRkUdp6SeqOpsRegion);
                     if (!INT_SUCCESS(status))
                     {
@@ -5556,6 +6402,7 @@ IntLixRkBaselineCaptureT0(
                     {
                         LOG("[LIX-RK-BL] EPT write hook set on udp6_seq_ops @0x%016llx (len=%u)\n",
                             gUdp6SeqOpsGva, LIX_RK_SEQ_OPS_BYTES);
+                        LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkUdp6SeqOpsRegion);
                     }
                 }
             }
@@ -5606,9 +6453,11 @@ IntLixRkBaselineCaptureT0(
                 }
             }
 
-            if (NULL != gLixRkHookObject && NULL == gLixRkExt4DirFopsRegion)
+            if (NULL != gLixRkHookObject &&
+                IntLixRkBaselineIsAnchorMonitorEnabledInternal("ext4_dir_fops_hash") &&
+                NULL == gLixRkExt4DirFopsRegion)
             {
-                status = IntHookObjectHookRegion(
+                status = IntHookObjectHookRegionEptOpt(
                     gLixRkHookObject,
                     0,
                     gExt4DirFopsGva,
@@ -5617,6 +6466,8 @@ IntLixRkBaselineCaptureT0(
                     IntLixRkInitCredEptCallback,
                     NULL,
                     0,
+                    LIX_RK_EPT_OPT_FAMILY_STATIC_WRITE_ANCHORS,
+                    LIX_RK_EPT_OPT_MODE_STRICT,
                     &gLixRkExt4DirFopsRegion);
                 if (!INT_SUCCESS(status))
                 {
@@ -5628,6 +6479,7 @@ IntLixRkBaselineCaptureT0(
                 {
                     LOG("[LIX-RK-BL] EPT write hook set on ext4_dir_operations @0x%016llx (len=%u)\n",
                         gExt4DirFopsGva, LIX_RK_FOPS_BYTES);
+                    LIX_RK_REGISTER_STATIC_WRITE_REGION(gLixRkExt4DirFopsRegion);
                 }
             }
         }
@@ -6965,6 +7817,56 @@ IntLixRkBaselineIsEnabled(
     return gLixRkAnchorsEnabled;
 }
 
+INTSTATUS
+IntLixRkBaselineSetAnchorMonitorEnabled(
+    _In_z_ const CHAR *AnchorName,
+    _In_ BOOLEAN Enabled
+    )
+{
+    LIX_RK_ANCHOR_MONITOR_CONTROL *ctrl = IntLixRkBaselineFindAnchorMonitorControl(AnchorName);
+    if (NULL == ctrl)
+    {
+        return INT_STATUS_NOT_FOUND;
+    }
+
+    const BOOLEAN requested = Enabled ? TRUE : FALSE;
+    if (ctrl->Enabled == requested)
+    {
+        return INT_STATUS_SUCCESS;
+    }
+
+    ctrl->Enabled = requested;
+
+    if (!requested)
+    {
+        if (NULL != ctrl->Region && NULL != *ctrl->Region)
+        {
+            LIX_RK_REMOVE_STATIC_WRITE_REGION(ctrl->Region);
+            *ctrl->Region = NULL;
+        }
+
+        LOG("[LIX-RK-BL] Anchor monitor disabled: %s\n", ctrl->AnchorName);
+        return INT_STATUS_SUCCESS;
+    }
+
+    LOG("[LIX-RK-BL] Anchor monitor enabled: %s\n", ctrl->AnchorName);
+
+    if (gLixRkAnchorsEnabled)
+    {
+        IntLixRkBaselineEnsureRuntimeAnchors();
+    }
+
+    return INT_STATUS_SUCCESS;
+}
+
+BOOLEAN
+IntLixRkBaselineIsAnchorMonitorEnabled(
+    _In_z_ const CHAR *AnchorName
+    )
+{
+    return IntLixRkBaselineIsAnchorMonitorEnabledInternal(AnchorName);
+}
+
 void
 IntLixRkBaselineSetInlineExecEnabled(
     _In_ BOOLEAN Enabled
@@ -6982,16 +7884,72 @@ IntLixRkBaselineSetInlineExecEnabled(
         {
             if (NULL != gCodeAnchors[i].InlineExecRegion)
             {
-                IntHookObjectRemoveRegion(&gCodeAnchors[i].InlineExecRegion, 0);
+                INTSTATUS status = IntHookObjectRemoveRegion(&gCodeAnchors[i].InlineExecRegion, 0);
+                if (!INT_SUCCESS(status))
+                {
+                    ERROR("[ERROR] IntHookObjectRemoveRegion failed for inline exec hook: 0x%08x\n", status);
+                }
+
                 gCodeAnchors[i].InlineExecRegion = NULL;
             }
 
             gCodeAnchors[i].InlineExecLastReportedTarget = 0;
+            gCodeAnchors[i].InlineExecHookSetTick = 0;
         }
     }
 
     LOG("[LIX-RK-BL] Inline-hook EXEC tracking %s.\n",
         gLixRkInlineExecEnabled ? "ENABLED" : "DISABLED");
+}
+
+//
+// Best-effort expiration for inline EXEC hooks that were installed but never hit.
+// These hooks are page-granular; keeping them around for long periods can create VMEXIT storms on hot pages.
+//
+#define LIX_RK_INLINE_EXEC_HOOK_TTL_SEC 1u
+
+void
+IntLixRkBaselineExpireInlineExecHooks(
+    _In_ QWORD NowTick
+    )
+{
+    if (!gLixRkInlineExecEnabled || NULL == gLixRkHookObject)
+    {
+        return;
+    }
+
+    if (0 == NowTick)
+    {
+        NowTick = gGuest.TimerCalls;
+    }
+
+    for (DWORD i = 0; i < gCodeAnchorsCount; i++)
+    {
+        LIX_RK_CODE_ANCHOR_STATE *a = &gCodeAnchors[i];
+
+        if (NULL == a->InlineExecRegion)
+        {
+            continue;
+        }
+
+        if (0 == a->InlineExecHookSetTick)
+        {
+            // Unknown install tick; keep it for now.
+            continue;
+        }
+
+        if (NowTick >= a->InlineExecHookSetTick &&
+            (NowTick - a->InlineExecHookSetTick) >= (QWORD)LIX_RK_INLINE_EXEC_HOOK_TTL_SEC)
+        {
+            INTSTATUS status = IntHookObjectRemoveRegion(&a->InlineExecRegion, 0);
+            if (!INT_SUCCESS(status))
+            {
+                ERROR("[ERROR] InlineHook: IntHookObjectRemoveRegion failed: 0x%08x\n", status);
+            }
+            a->InlineExecRegion = NULL;
+            a->InlineExecHookSetTick = 0;
+        }
+    }
 }
 
 BOOLEAN
@@ -8548,13 +9506,17 @@ IntLixRkTrustGetStat(
     {
         if (!gLixRkTrustStats[i].Valid)
         {
+            const QWORD now = gGuest.TimerCalls;
             gLixRkTrustStats[i].Valid = TRUE;
             gLixRkTrustStats[i].ModifierId = ModifierId;
-            gLixRkTrustStats[i].WindowStartTick = gGuest.TimerCalls;
+            gLixRkTrustStats[i].WindowStartTick = now;
             gLixRkTrustStats[i].HighCount = 0;
             gLixRkTrustStats[i].EventMask = 0;
             gLixRkTrustStats[i].SymEnumCount = 0;
-            gLixRkTrustStats[i].LastHighTick = 0;
+            gLixRkTrustStats[i].TracePatchCount = 0;
+            gLixRkTrustStats[i].FirstSeenTick = now;
+            gLixRkTrustStats[i].LastHighTick = now;
+            gLixRkTrustStats[i].LastEventTick = now;
             return &gLixRkTrustStats[i];
         }
     }
@@ -8631,6 +9593,39 @@ IntLixRkTrustModifierHasPendingDiffs(
     return total > 0;
 }
 
+static void
+IntLixRkTrustRequestSuspectRecheck(
+    _In_ QWORD ModifierId,
+    _In_opt_z_ const char *Reason
+    )
+{
+    // Best-effort: request stronger evidence gathering when a modifier becomes Suspect.
+    //
+    // Do not run heavy scans here; only set lightweight pending flags that are later consumed by
+    // IntLixRootkitPeriodicCheck.
+    gLixRkInitialCheckPending = TRUE;
+
+    if (IntLixRootkitIsInitialized())
+    {
+        IntLixRootkitRequestProcessCrossView(0);
+        IntLixRootkitRequestModuleCrossView(0);
+
+        // CV-2 is heavier; only forces an immediate run in Aggressive profile, otherwise it is just a hint.
+        IntLixRootkitRequestKernelGhostCrossView(0);
+
+        if (IntLixRootkitIsSocketCvEnabled())
+        {
+            IntLixRootkitRequestSocketCrossView(0);
+    }
+    }
+
+    LOG("[LIX-RK-TRUST] Suspect recheck requested: modifier=%llu reason=%s baseline=1 cv=proc,module%s%s\n",
+        ModifierId,
+        (NULL != Reason) ? Reason : "unknown",
+        IntLixRootkitIsSocketCvEnabled() ? ",socket" : "",
+        ",ghost");
+}
+
 void
 IntLixRkTrustUpdate(
     _In_ QWORD ModifierId,
@@ -8641,7 +9636,7 @@ IntLixRkTrustUpdate(
     if (NULL == st) return;
 
     const QWORD now = gGuest.TimerCalls;
-    const QWORD windowTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_TRUST_WINDOW_SEC;
+    const QWORD windowTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)gLixRkTrustWindowSec;
 
     if ((now - st->WindowStartTick) >= windowTicks)
     {
@@ -8649,6 +9644,7 @@ IntLixRkTrustUpdate(
         st->HighCount = 0;
         st->EventMask = 0;
         st->SymEnumCount = 0;
+        st->TracePatchCount = 0;
     }
 
     // Remember which categories were seen in the current sliding window.
@@ -8661,8 +9657,8 @@ IntLixRkTrustUpdate(
         st->EventMask |= 1u;
     }
 
-    // Always update the last activity tick (used by the auto-upgrade logic).
-    st->LastHighTick = now;
+    // Always update the last activity tick (debug/telemetry).
+    st->LastEventTick = now;
 
     // Only some event categories contribute to the "high events" counter.
     BOOLEAN countHigh = TRUE;
@@ -8671,7 +9667,7 @@ IntLixRkTrustUpdate(
     {
     case lixRkTrustEventSymEnum:
         st->SymEnumCount++;
-        if (st->SymEnumCount >= LIX_RK_TRUST_SYMENUM_HIGH_STEP)
+        if (st->SymEnumCount >= gLixRkTrustSymEnumHighStep)
         {
             st->SymEnumCount = 0;
             countHigh = TRUE;
@@ -8682,6 +9678,20 @@ IntLixRkTrustUpdate(
         }
         break;
 
+    case lixRkTrustEventTracePatch:
+        // Kernel text patching is treated as a high-impact signal.
+        st->TracePatchCount++;
+        countHigh = TRUE;
+        break;
+
+    case lixRkTrustEventTraceReg:
+        // Tracing registration APIs can be exercised in benign developer workloads (ftrace/kprobe),
+        // so treat them as soft events:
+        //  - do not contribute to the "high events" counter (avoid auto-downgrade to Suspect)
+        //  - do not reset the "high-free" timer used by auto-upgrade to Benign
+        countHigh = FALSE;
+        break;
+
     default:
         countHigh = TRUE;
         break;
@@ -8690,16 +9700,18 @@ IntLixRkTrustUpdate(
     if (countHigh)
     {
         st->HighCount++;
+        st->LastHighTick = now;
     }
 
     LIX_RK_MODIFIER *mod = IntLixRkTrustFindModifierMutable(ModifierId);
     if (NULL != mod && mod->TrustState != lixRkModifierTrustKernel && mod->TrustState != lixRkModifierTrustSuspect)
     {
-        if (st->HighCount >= LIX_RK_TRUST_DOWN_HIGH)
+        if (st->HighCount >= gLixRkTrustDownHigh)
         {
             mod->TrustState = lixRkModifierTrustSuspect;
             LOG("[LIX-RK-BL] Modifier %llu downgraded to Suspect (high events=%u)\n",
                 ModifierId, st->HighCount);
+            IntLixRkTrustRequestSuspectRecheck(ModifierId, "high_events");
         }
     }
 
@@ -8707,7 +9719,7 @@ IntLixRkTrustUpdate(
     DWORD pendCount = 0, distinct = 0;
     if (IntLixRkTrustModifierHasPendingDiffs(ModifierId, &pendCount, &distinct))
     {
-        if (pendCount > LIX_RK_TRUST_PENDING_MAX && distinct >= LIX_RK_TRUST_PENDING_DUP)
+        if (pendCount > gLixRkTrustPendingMax && distinct >= gLixRkTrustPendingDup)
         {
             LIX_RK_MODIFIER *modp = IntLixRkTrustFindModifierMutable(ModifierId);
             if (NULL != modp && modp->TrustState != lixRkModifierTrustKernel &&
@@ -8716,6 +9728,7 @@ IntLixRkTrustUpdate(
                 modp->TrustState = lixRkModifierTrustSuspect;
                 LOG("[LIX-RK-BL] Modifier %llu downgraded to Suspect due to pending diffs: total=%u anchors=%u\n",
                     ModifierId, pendCount, distinct);
+                IntLixRkTrustRequestSuspectRecheck(ModifierId, "pending_diffs");
             }
         }
     }
@@ -8726,11 +9739,13 @@ IntLixRkTrustPeriodicTick(
     void
     )
 {
-#if !LIX_RK_TRUST_AUTO_UPGRADE_BENIGN
-    return;
-#else
+    if (!gLixRkTrustAutoUpgradeBenign)
+    {
+        return;
+    }
+
     const QWORD now = gGuest.TimerCalls;
-    const QWORD upgradeTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)LIX_RK_TRUST_UP_SEC;
+    const QWORD upgradeTicks = (QWORD)IG_TIMER_FREQUENCY * (QWORD)gLixRkTrustUpSec;
 
     for (DWORD i = 0; i < gModifierCount; i++)
     {
@@ -8742,7 +9757,14 @@ IntLixRkTrustPeriodicTick(
         LIX_RK_TRUST_STAT *st = IntLixRkTrustGetStat(mod->Id);
         if (NULL == st) continue;
 
-        if (st->LastHighTick != 0 && (now - st->LastHighTick) < upgradeTicks)
+        // Require the modifier to be observed for at least upgradeTicks, and avoid upgrading if we saw a recent
+        // "high" trust event in the same period.
+        if ((now - st->FirstSeenTick) < upgradeTicks)
+        {
+            continue;
+        }
+
+        if ((now - st->LastHighTick) < upgradeTicks)
         {
             continue;
         }
@@ -8755,7 +9777,6 @@ IntLixRkTrustPeriodicTick(
         mod->TrustState = lixRkModifierTrustBenign;
         LOG("[LIX-RK-BL] Modifier %llu upgraded to Benign (silent window satisfied)\n", mod->Id);
     }
-#endif
 }
 
 INTSTATUS
@@ -9185,6 +10206,20 @@ IntLixRkBaselineSaveInternal(
         firstMod = FALSE;
     }
     fprintf(f, "  ],\n");
+
+    LIX_RK_TRUST_CONFIG trustCfg;
+    IntLixRkTrustGetConfig(&trustCfg);
+    fprintf(f,
+            "  \"trust_config\": {\"window_sec\":%u,\"down_high\":%u,\"up_sec\":%u,"
+            "\"pending_max\":%u,\"pending_dup\":%u,\"symenum_high_step\":%u,\"auto_upgrade_benign\":%u},\n",
+            trustCfg.WindowSec,
+            trustCfg.DownHigh,
+            trustCfg.UpSec,
+            trustCfg.PendingMax,
+            trustCfg.PendingDup,
+            trustCfg.SymEnumHighStep,
+            trustCfg.AutoUpgradeBenign ? 1u : 0u);
+
     fprintf(f, "  \"has_diffs\": true\n");
     fprintf(f, "}\n");
     fclose(f);
@@ -9199,8 +10234,6 @@ IntLixRkBaselineSaveInternal(
 
     fprintf(df, "{\n");
     fprintf(df, "  \"version\": %llu,\n", gLixRkBaselineVersion);
-    fprintf(df, "  \"diffs\": [\n");
-
     DWORD total = gAnchorDiffCount;
     DWORD startIndex = 0;
     if (total > LIX_RK_MAX_ANCHOR_DIFFS)
@@ -9212,7 +10245,14 @@ IntLixRkBaselineSaveInternal(
         startIndex = 0;
     }
 
+    fprintf(df, "  \"capacity\": %u,\n", LIX_RK_MAX_ANCHOR_DIFFS);
+    fprintf(df, "  \"total_diffs\": %u,\n", total);
+    fprintf(df, "  \"evicted\": %u,\n", (total > LIX_RK_MAX_ANCHOR_DIFFS) ? (total - LIX_RK_MAX_ANCHOR_DIFFS) : 0);
+    fprintf(df, "  \"start_index\": %u,\n", startIndex);
+    fprintf(df, "  \"diffs\": [\n");
+
     BOOLEAN first = TRUE;
+    DWORD selected = 0;
     for (DWORD i = startIndex; i < total; i++)
     {
         DWORD idx = i % LIX_RK_MAX_ANCHOR_DIFFS;
@@ -9223,15 +10263,19 @@ IntLixRkBaselineSaveInternal(
         }
 
         fprintf(df,
-                "    %s{\"id\":%llu,\"anchor\":\"%s\",\"old\":%llu,\"new\":%llu,\"state\":%u,"
-                "\"modifier\":%llu,\"from_ver\":%llu,\"merged_ver\":%llu,\"mod_hash\":%u}\n",
+                "    %s{\"id\":%llu,\"ts\":%llu,\"anchor\":\"%s\",\"old\":%llu,\"new\":%llu,\"state\":%u,"
+                "\"modifier\":%llu,\"from_ver\":%llu,\"merged_ver\":%llu,\"mod_hash\":%u,"
+                "\"cpu\":%u,\"rip\":%llu,\"cr3\":%llu,\"ctx_digest\":%u}\n",
                 first ? "" : ",",
-                d->Id, d->AnchorName, d->OldValue, d->NewValue, d->State,
-                d->ModifierId, d->FromBaselineVer, d->MergedBaselineVer, d->ModuleNameHash);
+                d->Id, d->Timestamp, d->AnchorName, d->OldValue, d->NewValue, d->State,
+                d->ModifierId, d->FromBaselineVer, d->MergedBaselineVer, d->ModuleNameHash,
+                d->Cpu, d->Rip, d->Cr3, d->CtxDigest);
         first = FALSE;
+        selected++;
     }
 
-    fprintf(df, "  ]\n");
+    fprintf(df, "  ],\n");
+    fprintf(df, "  \"selected\": %u\n", selected);
     fprintf(df, "}\n");
     fclose(df);
 
@@ -9311,6 +10355,173 @@ IntLixRkBaselineResetAllRuntime(
     gModChainCount = 0;
 }
 
+static const char *
+IntLixRkBaselineSkipWs(
+    _In_opt_z_ const char *Ptr
+    )
+{
+    const char *p = Ptr;
+    while (NULL != p && (' ' == *p || '\t' == *p || '\r' == *p || '\n' == *p))
+    {
+        p++;
+    }
+    return p;
+}
+
+static BOOLEAN
+IntLixRkBaselineParseJsonUllField(
+    _In_opt_z_ const char *Line,
+    _In_opt_z_ const char *Key,
+    _Out_ unsigned long long *Value
+    )
+{
+    if (NULL == Line || NULL == Key || NULL == Value)
+    {
+        return FALSE;
+    }
+
+    const char *p = strstr(Line, Key);
+    if (NULL == p)
+    {
+        return FALSE;
+    }
+
+    p += strlen(Key);
+    p = IntLixRkBaselineSkipWs(p);
+    if (NULL == p || '\0' == *p)
+    {
+        return FALSE;
+    }
+
+    return 1 == sscanf(p, "%llu", Value);
+}
+
+static BOOLEAN
+IntLixRkBaselineParseJsonUintField(
+    _In_opt_z_ const char *Line,
+    _In_opt_z_ const char *Key,
+    _Out_ unsigned int *Value
+    )
+{
+    if (NULL == Line || NULL == Key || NULL == Value)
+    {
+        return FALSE;
+    }
+
+    const char *p = strstr(Line, Key);
+    if (NULL == p)
+    {
+        return FALSE;
+    }
+
+    p += strlen(Key);
+    p = IntLixRkBaselineSkipWs(p);
+    if (NULL == p || '\0' == *p)
+    {
+        return FALSE;
+    }
+
+    return 1 == sscanf(p, "%u", Value);
+}
+
+static BOOLEAN
+IntLixRkBaselineParseJsonStringField(
+    _In_opt_z_ const char *Line,
+    _In_opt_z_ const char *KeyPrefix,
+    _Out_writes_(OutSize) char *Out,
+    _In_ size_t OutSize
+    )
+{
+    if (NULL == Line || NULL == KeyPrefix || NULL == Out || 0 == OutSize)
+    {
+        return FALSE;
+    }
+
+    Out[0] = '\0';
+
+    const char *p = strstr(Line, KeyPrefix);
+    if (NULL == p)
+    {
+        return FALSE;
+    }
+
+    p += strlen(KeyPrefix);
+
+    size_t i = 0;
+    while (i + 1 < OutSize && '\0' != p[i] && '"' != p[i])
+    {
+        Out[i] = p[i];
+        i++;
+    }
+
+    Out[i] = '\0';
+    return i > 0;
+}
+
+static BOOLEAN
+IntLixRkBaselineParseDiffFromJsonLine(
+    _In_opt_z_ const char *Line,
+    _Out_ LIX_RK_ANCHOR_DIFF *Diff
+    )
+{
+    if (NULL == Line || NULL == Diff)
+    {
+        return FALSE;
+    }
+
+    unsigned long long id = 0, ts = 0, oldv = 0, newv = 0, modid = 0, fromv = 0, mergedv = 0, rip = 0, cr3 = 0;
+    unsigned int state = 0, modhash = 0, cpu = 0, ctxDigest = 0;
+    char anchor[64] = {0};
+
+    if (!IntLixRkBaselineParseJsonUllField(Line, "\"id\":", &id))
+    {
+        return FALSE;
+    }
+
+    // Optional fields.
+    (void)IntLixRkBaselineParseJsonUllField(Line, "\"ts\":", &ts);
+
+    if (!IntLixRkBaselineParseJsonStringField(Line, "\"anchor\":\"", anchor, sizeof(anchor)))
+    {
+        return FALSE;
+    }
+
+    if (!IntLixRkBaselineParseJsonUllField(Line, "\"old\":", &oldv) ||
+        !IntLixRkBaselineParseJsonUllField(Line, "\"new\":", &newv) ||
+        !IntLixRkBaselineParseJsonUintField(Line, "\"state\":", &state))
+    {
+        return FALSE;
+    }
+
+    (void)IntLixRkBaselineParseJsonUllField(Line, "\"modifier\":", &modid);
+    (void)IntLixRkBaselineParseJsonUllField(Line, "\"from_ver\":", &fromv);
+    (void)IntLixRkBaselineParseJsonUllField(Line, "\"merged_ver\":", &mergedv);
+    (void)IntLixRkBaselineParseJsonUintField(Line, "\"mod_hash\":", &modhash);
+
+    (void)IntLixRkBaselineParseJsonUintField(Line, "\"cpu\":", &cpu);
+    (void)IntLixRkBaselineParseJsonUllField(Line, "\"rip\":", &rip);
+    (void)IntLixRkBaselineParseJsonUllField(Line, "\"cr3\":", &cr3);
+    (void)IntLixRkBaselineParseJsonUintField(Line, "\"ctx_digest\":", &ctxDigest);
+
+    memzero(Diff, sizeof(*Diff));
+    Diff->Id = id;
+    Diff->Timestamp = ts;
+    IntLixRkSafeCopyTrunc(Diff->AnchorName, sizeof(Diff->AnchorName), anchor);
+    Diff->OldValue = oldv;
+    Diff->NewValue = newv;
+    Diff->State = (LIX_RK_ANCHOR_DIFF_STATE)state;
+    Diff->ModifierId = modid;
+    Diff->FromBaselineVer = fromv;
+    Diff->MergedBaselineVer = mergedv;
+    Diff->ModuleNameHash = modhash;
+    Diff->Cpu = cpu;
+    Diff->Rip = rip;
+    Diff->Cr3 = cr3;
+    Diff->CtxDigest = ctxDigest;
+
+    return TRUE;
+}
+
 static INTSTATUS
 IntLixRkBaselineLoadInternal(
     _In_z_ const char *BaselinePath,
@@ -9350,6 +10561,29 @@ IntLixRkBaselineLoadInternal(
             {
                 gLixRkBaselineVersion = ver;
             }
+            continue;
+        }
+
+        // trust_config: {"window_sec":...,"down_high":...,"up_sec":...,"pending_max":...,"pending_dup":...,
+        //               "symenum_high_step":...,"auto_upgrade_benign":...}
+        if (strstr(line, "\"trust_config\"") != NULL)
+        {
+            LIX_RK_TRUST_CONFIG cfg;
+            IntLixRkTrustGetConfig(&cfg);
+
+            unsigned int tmp = 0;
+            if (IntLixRkBaselineParseJsonUintField(line, "\"window_sec\":", &tmp)) cfg.WindowSec = tmp;
+            if (IntLixRkBaselineParseJsonUintField(line, "\"down_high\":", &tmp)) cfg.DownHigh = tmp;
+            if (IntLixRkBaselineParseJsonUintField(line, "\"up_sec\":", &tmp)) cfg.UpSec = tmp;
+            if (IntLixRkBaselineParseJsonUintField(line, "\"pending_max\":", &tmp)) cfg.PendingMax = tmp;
+            if (IntLixRkBaselineParseJsonUintField(line, "\"pending_dup\":", &tmp)) cfg.PendingDup = tmp;
+            if (IntLixRkBaselineParseJsonUintField(line, "\"symenum_high_step\":", &tmp)) cfg.SymEnumHighStep = tmp;
+            if (IntLixRkBaselineParseJsonUintField(line, "\"auto_upgrade_benign\":", &tmp))
+            {
+                cfg.AutoUpgradeBenign = (0 != tmp);
+            }
+
+            IntLixRkTrustSetConfig(&cfg);
             continue;
         }
 
@@ -9425,34 +10659,18 @@ IntLixRkBaselineLoadInternal(
             continue;
         }
 
-        // diffs: {"id":...,"anchor":"...","old":...,"new":...,"state":...,"modifier":...,"from_ver":...,"merged_ver":...,"mod_hash":...}
+        // diffs: {"id":...,"ts":...,"anchor":"...","old":...,"new":...,"state":...,"modifier":...,
+        //         "from_ver":...,"merged_ver":...,"mod_hash":...,"cpu":...,"rip":...,"cr3":...,"ctx_digest":...}
         if (strstr(line, "\"anchor\"") != NULL && strstr(line, "\"old\"") != NULL &&
             strstr(line, "\"new\"") != NULL && strstr(line, "\"state\"") != NULL)
         {
-            unsigned long long id=0, oldv=0, newv=0, modid=0, fromv=0, mergedv=0;
-            unsigned int state=0, modhash=0;
-            char anchor[64]={0};
-
-            // AnchorName is limited to 32 bytes in LIX_RK_ANCHOR_DIFF, so cap to 31 here.
-            if (9 == sscanf(line,
-                            " %*[^0-9]%llu%*[^\\\"]\"%31[^\"]\"%*[^0-9]%llu%*[^0-9]%llu%*[^0-9]%u%*[^0-9]%llu%*[^0-9]%llu%*[^0-9]%llu%*[^0-9]%u",
-                            &id, anchor, &oldv, &newv, &state, &modid, &fromv, &mergedv, &modhash))
+            LIX_RK_ANCHOR_DIFF tmp;
+            if (IntLixRkBaselineParseDiffFromJsonLine(line, &tmp) && 0 != tmp.Id)
             {
                 DWORD idx = gAnchorDiffCount % LIX_RK_MAX_ANCHOR_DIFFS;
-                LIX_RK_ANCHOR_DIFF *d = &gAnchorDiffs[idx];
-                memzero(d, sizeof(*d));
-                d->Id = id;
-                // AnchorName 同样为 32 字节固定数组, 使用安全截断拷贝。
-                IntLixRkSafeCopyTrunc(d->AnchorName, sizeof(d->AnchorName), anchor);
-                d->OldValue = oldv;
-                d->NewValue = newv;
-                d->State = (LIX_RK_ANCHOR_DIFF_STATE)state;
-                d->ModifierId = modid;
-                d->FromBaselineVer = fromv;
-                d->MergedBaselineVer = mergedv;
-                d->ModuleNameHash = modhash;
+                gAnchorDiffs[idx] = tmp;
                 gAnchorDiffCount++;
-                if (id >= gAnchorDiffNextId) gAnchorDiffNextId = id + 1;
+                if (tmp.Id >= gAnchorDiffNextId) gAnchorDiffNextId = tmp.Id + 1;
             }
             continue;
         }
@@ -9472,33 +10690,18 @@ IntLixRkBaselineLoadInternal(
 
         while (NULL != fgets(line, sizeof(line), df))
         {
-            // diffs: {"id":...,"anchor":"...","old":...,"new":...,"state":...,"modifier":...,"from_ver":...,"merged_ver":...,"mod_hash":...}
+            // diffs: {"id":...,"ts":...,"anchor":"...","old":...,"new":...,"state":...,"modifier":...,
+            //         "from_ver":...,"merged_ver":...,"mod_hash":...,"cpu":...,"rip":...,"cr3":...,"ctx_digest":...}
             if (strstr(line, "\"anchor\"") != NULL && strstr(line, "\"old\"") != NULL &&
                 strstr(line, "\"new\"") != NULL && strstr(line, "\"state\"") != NULL)
             {
-                unsigned long long id=0, oldv=0, newv=0, modid=0, fromv=0, mergedv=0;
-                unsigned int state=0, modhash=0;
-                char anchor[64]={0};
-
-                // AnchorName is limited to 32 bytes in LIX_RK_ANCHOR_DIFF, so cap to 31 here.
-                if (9 == sscanf(line,
-                                " %*[^0-9]%llu%*[^\\\"]\"%31[^\"]\"%*[^0-9]%llu%*[^0-9]%llu%*[^0-9]%u%*[^0-9]%llu%*[^0-9]%llu%*[^0-9]%llu%*[^0-9]%u",
-                                &id, anchor, &oldv, &newv, &state, &modid, &fromv, &mergedv, &modhash))
+                LIX_RK_ANCHOR_DIFF tmp;
+                if (IntLixRkBaselineParseDiffFromJsonLine(line, &tmp) && 0 != tmp.Id)
                 {
                     DWORD idx = gAnchorDiffCount % LIX_RK_MAX_ANCHOR_DIFFS;
-                    LIX_RK_ANCHOR_DIFF *d = &gAnchorDiffs[idx];
-                    memzero(d, sizeof(*d));
-                    d->Id = id;
-                    IntLixRkSafeCopyTrunc(d->AnchorName, sizeof(d->AnchorName), anchor);
-                    d->OldValue = oldv;
-                    d->NewValue = newv;
-                    d->State = (LIX_RK_ANCHOR_DIFF_STATE)state;
-                    d->ModifierId = modid;
-                    d->FromBaselineVer = fromv;
-                    d->MergedBaselineVer = mergedv;
-                    d->ModuleNameHash = modhash;
+                    gAnchorDiffs[idx] = tmp;
                     gAnchorDiffCount++;
-                    if (id >= gAnchorDiffNextId) gAnchorDiffNextId = id + 1;
+                    if (tmp.Id >= gAnchorDiffNextId) gAnchorDiffNextId = tmp.Id + 1;
                 }
             }
         }
@@ -9700,8 +10903,7 @@ IntLixRkBaselineLoadInternal(
     // 加载外部基线后自动启用静态锚点检测，无需手工 !rk_bl_enable。
     IntLixRkBaselineSetEnabled(TRUE);
 
-    // 同时默认开启 inline‑hook EXEC 行为跟踪; 如需关闭可使用调试命令。
-    IntLixRkBaselineSetInlineExecEnabled(TRUE);
+    // Inline-hook EXEC 行为跟踪保持为“可选能力”，不在 load 时强制打开（由 profile/调试命令控制）。
 
     return INT_STATUS_SUCCESS;
 }

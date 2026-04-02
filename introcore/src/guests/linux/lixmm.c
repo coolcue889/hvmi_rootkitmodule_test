@@ -37,6 +37,11 @@
 ///
 #define for_each_vad(Process, _var_name)        list_for_each((Process)->Vmas, LIX_VMA, _var_name)
 
+// Family for process executable VMA monitoring hooks.
+// Kept STRICT by default; runtime policy can downgrade if needed.
+#define LIX_MM_EPT_OPT_FAMILY_PROCESS_EXEC_MONITOR 6U
+#define LIX_MM_EPT_OPT_MODE_STRICT                 0U
+
 
 static INTSTATUS
 IntLixVmaFill(
@@ -1368,15 +1373,17 @@ IntLixVmaProtect(
         goto _mark_protection;
     }
 
-    status = IntHookObjectHookRegion(Vma->Process->HookObject,
-                                     Vma->Process->Cr3,
-                                     Vma->Start,
-                                     Vma->End - Vma->Start,
-                                     IG_EPT_HOOK_EXECUTE,
-                                     IntLixVmaHandlePageExecution,
-                                     Vma,
-                                     0,
-                                     (HOOK_REGION_DESCRIPTOR **)&Vma->Hook);
+    status = IntHookObjectHookRegionEptOpt(Vma->Process->HookObject,
+                                           Vma->Process->Cr3,
+                                           Vma->Start,
+                                           Vma->End - Vma->Start,
+                                           IG_EPT_HOOK_EXECUTE,
+                                           IntLixVmaHandlePageExecution,
+                                           Vma,
+                                           0,
+                                           LIX_MM_EPT_OPT_FAMILY_PROCESS_EXEC_MONITOR,
+                                           LIX_MM_EPT_OPT_MODE_STRICT,
+                                           (HOOK_REGION_DESCRIPTOR **)&Vma->Hook);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectHookRegion failed for [%llx - %llx]: %08x\n",

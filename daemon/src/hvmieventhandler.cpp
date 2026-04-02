@@ -74,7 +74,8 @@ void HvmiEventHandler::handleMSR( unsigned short vcpu, uint32_t msr, uint64_t ol
 }
 
 void HvmiEventHandler::handlePageFault( unsigned short vcpu, const bdvmi::Registers &regs, uint64_t physAddress,
-                                        uint64_t virtAddress, bool read, bool write, bool execute, bool /* inGpt */,
+                                        uint64_t virtAddress, uint16_t view, bool read, bool write, bool execute,
+                                        bool /* inGpt */,
                                         bdvmi::HVAction &hvAction, bdvmi::EmulatorContext &emulatorCtx,
                                         unsigned short &instructionLength )
 {
@@ -88,7 +89,8 @@ void HvmiEventHandler::handlePageFault( unsigned short vcpu, const bdvmi::Regist
 	if ( !pim_ )
 		return;
 
-	status = pim_->EPTViolation( physAddress, virtAddress, vcpu, &introAction, violation, regs, emulatorCtx );
+	status = pim_->EPTViolation( physAddress, virtAddress, view, vcpu, &introAction, violation, regs,
+	                             emulatorCtx );
 
 	instructionLength = 0;
 
@@ -211,6 +213,24 @@ void HvmiEventHandler::handleDescriptorAccess( unsigned short vcpu, const bdvmi:
 	handleIntrocoreAction( introAction, hvAction, false, false );
 }
 
+void HvmiEventHandler::handleDeferredVerify( uint16_t view, uint64_t gfn, uint32_t reason,
+                                            const bdvmi::DeferredVerifyContext &context )
+{
+	if ( !pim_ )
+		return;
+
+	pim_->deferredVerify( view, gfn, reason, context );
+}
+
+bool HvmiEventHandler::queryDeferredVerifyFamily( uint16_t view, uint64_t gfn, uint32_t access,
+                                                  uint32_t &family )
+{
+	if ( !pim_ )
+		return false;
+
+	return pim_->queryDeferredVerifyFamilyHint( view, gfn, access & 0x7U, family );
+}
+
 void HvmiEventHandler::handleSessionOver( bdvmi::GuestState guestState )
 {
 	if ( !pim_ )
@@ -221,6 +241,12 @@ void HvmiEventHandler::handleSessionOver( bdvmi::GuestState guestState )
 
 void HvmiEventHandler::handleFatalError()
 {
+	// libbdvmi notifies fatal errors (for example, EINVAL on xc_domain_hvm_getcontext_partial)
+	// when the domain is no longer accessible (crashed/destroyed). Treat this as a session-over
+	// condition so the teardown path avoids guest register queries/agent injection.
+	if ( pim_ )
+		pim_->notifySessionOver( bdvmi::POST_SHUTDOWN );
+
 	bdvmi::logger << bdvmi::ERROR << "Fatal error trying to access domain (most likely forced shutdown), exiting!"
 	              << std::flush;
 
@@ -237,14 +263,17 @@ void HvmiEventHandler::runPreEvent()
 
 		if ( pim_ ) {
 			uint64_t introspectionOptions = settings_.introspectionOptions_;
+			const bool policyLoaded = settings_.loadVmPolicy( domainUuid_ );
 
-			if ( settings_.loadVmPolicy( domainUuid_ ) &&
-			     introspectionOptions != settings_.introspectionOptions_ ) {
+			if ( policyLoaded && introspectionOptions != settings_.introspectionOptions_ ) {
 				bdvmi::logger << bdvmi::DEBUG << "Introspection options changed from " << std::hex
 				              << std::showbase << introspectionOptions << " to "
 				              << settings_.introspectionOptions_ << std::flush;
 				pim_->updateIntrocoreOptions( settings_ );
 			}
+
+			if ( policyLoaded )
+				pim_->syncEptOptRuntimeEnv();
 
 			pim_->updateLiveUpdate();
 			pim_->updateExceptions();

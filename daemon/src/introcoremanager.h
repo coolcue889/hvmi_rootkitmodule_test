@@ -15,6 +15,7 @@
 #include <future>
 #include <introcore.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -122,10 +123,22 @@ public:
 	// Used by other daemon components (for example, behavior baseline) to sync state into introcore.
 	void submitIntrocoreCommand( const std::string &command );
 
+	// Syncs daemon eptOpt settings to libbdvmi runtime env variables.
+	void syncEptOptRuntimeEnv();
+
+	// Phase 2 entry point for EPT optimization deferred-verify callbacks.
+	// Intended to run semantic checks outside the hot VMExit path.
+	void deferredVerify( uint16_t view, uint64_t gfn, uint32_t reason,
+	                     const bdvmi::DeferredVerifyContext &context );
+
+	// Best-effort family hint query used by libbdvmi deferred-verify reason composition.
+	bool queryDeferredVerifyFamilyHint( uint16_t view, uint64_t gfn, uint32_t accessClass, uint32_t &family );
+
 	INTSTATUS CRWrite( DWORD CpuNumber, DWORD Cr, QWORD OldValue, QWORD NewValue, const bdvmi::Registers &regs,
 	                   INTRO_ACTION *Action );
 
-	INTSTATUS EPTViolation( QWORD PhysicalAddress, QWORD VirtualAddress, DWORD CpuNumber, INTRO_ACTION *Action,
+	INTSTATUS EPTViolation( QWORD PhysicalAddress, QWORD VirtualAddress, WORD View, DWORD CpuNumber,
+	                        INTRO_ACTION *Action,
 	                        BYTE Type, const bdvmi::Registers &regs, bdvmi::EmulatorContext &emulatorCtx );
 
 	INTSTATUS MSRViolation( DWORD Msr, IG_MSR_HOOK_TYPE Flags, INTRO_ACTION *Action, QWORD OriginalValue,
@@ -240,6 +253,13 @@ private: // GLUE_IFACE callbacks
 
 	static INTSTATUS IntSetEPTPageProtection( void *GuestHandle, DWORD EptIndex, QWORD Address, BYTE Read,
 	                                          BYTE Write, BYTE Execute );
+
+	static INTSTATUS IntEptOptRequestOpen( void *GuestHandle, DWORD EptIndex, QWORD Address, IG_EPT_ACCESS Access,
+	                                       DWORD WindowMs, DWORD Reason, DWORD Family );
+	static INTSTATUS IntEptOptRegisterHookPage( void *GuestHandle, DWORD EptIndex, QWORD Address,
+	                                            IG_EPT_ACCESS Access, DWORD Family, DWORD Mode );
+	static INTSTATUS IntEptOptUnregisterHookPage( void *GuestHandle, DWORD EptIndex, QWORD Address,
+	                                              IG_EPT_ACCESS Access, DWORD Family, DWORD Mode );
 
 	static INTSTATUS IntRegisterEPTHandler( void *GuestHandle, PFUNC_IntEPTViolationCallback Callback );
 
@@ -436,6 +456,21 @@ private:
 	// This is used by a scan engine to indicate that a scan request has completed
 	static void engineScanComplete( void *ctx, void *param, const char *detection, const char *enginesVersion );
 
+	// Must be called with deferredVerifyPolicyMutex_ held.
+	void pruneDeferredVerifyFamilyHintsLocked( uint64_t nowMs, uint64_t ttlMs, size_t cap );
+	void seedDeferredVerifyFamilyHintLocked( uint16_t view, uint64_t gfn, uint32_t accessMask, uint32_t family,
+	                                         uint64_t ts );
+	bool lookupDeferredVerifyFamilyFromActiveRegistrations( uint16_t view, uint64_t gfn, uint32_t accessClass,
+	                                                        uint32_t &family );
+	bool rebuildDeferredVerifyFamilyHintsFromRegistrations( bool clearExisting );
+
+	// Recomputes and applies effective hook lifecycle policies (strict/one-shot/deferred/periodic-only).
+	void applyHookLifecyclePolicies();
+
+	// Best-effort first-trigger hook lifecycle handler (currently used for one-shot families).
+	void handleHookLifecycleTrigger( uint32_t familyClass, uint16_t view, uint64_t gfn, uint32_t accessClass,
+	                                 const std::string &anchorName = std::string() );
+
 private:
 	GLUE_IFACE           iface_{};
 	UPPER_IFACE          uface_{};
@@ -459,10 +494,80 @@ private:
 	std::atomic_uint                               cachedCpuCount_{ 0 };
 		std::vector<std::pair<bool, bdvmi::Registers>> vcpuRegsCache_;
 		bool                                           setEip_{ true };
-		std::thread                                    timerThread_;
-		std::mutex                                     cacheMutex_;
-		std::mutex                                     introCommandMutex_;
-		bdvmi::EmulatorContext                         emulatorCtx_;
+	std::thread                                    timerThread_;
+	std::mutex                                     cacheMutex_;
+	std::mutex                                     introCommandMutex_;
+	std::mutex                                     deferredVerifyRateMutex_;
+	std::unordered_map<uint64_t, uint64_t>        deferredVerifyLastRunByPage_;
+	std::mutex                                     deferredVerifyPolicyMutex_;
+	std::unordered_map<uint32_t, std::string>     deferredVerifyFamilyModeOverrides_;
+	std::unordered_map<uint32_t, std::string>     deferredVerifyFamilyCommandOverrides_;
+	std::unordered_map<uint32_t, std::string>     deferredVerifyFamilyCrossViewCommandOverrides_;
+	std::unordered_map<uint32_t, std::string>     deferredVerifyFamilyLifecycleCommandOverrides_;
+	std::unordered_map<uint64_t, std::pair<uint32_t, uint64_t>> deferredVerifyFamilyHintsByGfn_;
+	uint64_t                                       deferredVerifyFamilyHintsNextGcMs_{ 0 };
+	std::atomic_uint32_t                           currentEptViolationView_{ 0xFFFFU };
+	std::atomic_uint64_t                           deferredVerifyHintLookups_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyHintHits_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyHintMisses_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyHintPromotions_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyHintPrunedExpired_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyHintPrunedCapacity_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyLastRunMs_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyIssued_{ 0 };
+	std::atomic_uint64_t                           deferredVerifySuppressed_{ 0 };
+	std::atomic_uint64_t                           deferredVerifyFiltered_{ 0 };
+	std::mutex                                     hookLifecycleRegistrationMutex_;
+	std::mutex                                     hookLifecycleMutex_;
+	std::unordered_map<uint32_t, uint8_t>         hookLifecycleEffectiveModeByFamily_;
+	std::unordered_set<uint32_t>                  hookLifecycleExplicitFamilies_;
+	std::unordered_set<uint32_t>                  hookLifecycleOneShotTriggeredFamilies_;
+	std::unordered_set<std::string>               hookLifecycleOneShotTriggeredAnchors_;
+	struct HookLifecycleRegistrationKey
+	{
+		uint16_t view{ 0 };
+		uint64_t gfn{ 0 };
+		uint32_t accessMask{ 0 };
+		uint32_t family{ 0 };
+		uint32_t requestedMode{ 0 };
+
+		bool operator==( const HookLifecycleRegistrationKey &other ) const
+		{
+			return view == other.view && gfn == other.gfn && accessMask == other.accessMask &&
+			       family == other.family && requestedMode == other.requestedMode;
+		}
+	};
+	struct HookLifecycleRegistrationKeyHash
+	{
+		size_t operator()( const HookLifecycleRegistrationKey &key ) const
+		{
+			size_t h = std::hash<uint64_t>{}( key.gfn );
+			h ^= std::hash<uint32_t>{}( static_cast<uint32_t>( key.view ) ) + 0x9e3779b9U + ( h << 6U ) +
+			     ( h >> 2U );
+			h ^= std::hash<uint32_t>{}( key.accessMask ) + 0x9e3779b9U + ( h << 6U ) + ( h >> 2U );
+			h ^= std::hash<uint32_t>{}( key.family ) + 0x9e3779b9U + ( h << 6U ) + ( h >> 2U );
+			h ^= std::hash<uint32_t>{}( key.requestedMode ) + 0x9e3779b9U + ( h << 6U ) + ( h >> 2U );
+			return h;
+		}
+	};
+	struct HookLifecycleRegistrationValue
+	{
+		uint32_t effectiveMode{ 0 };
+		uint32_t refs{ 0 };
+	};
+	std::unordered_map<HookLifecycleRegistrationKey, HookLifecycleRegistrationValue,
+	                   HookLifecycleRegistrationKeyHash>
+	                                            hookLifecycleRegistrationModesByKey_;
+	std::atomic_uint64_t                           hookLifecycleApplyActions_{ 0 };
+	std::atomic_uint64_t                           hookLifecycleApplyErrors_{ 0 };
+	std::atomic_uint64_t                           hookLifecycleResyncActions_{ 0 };
+	std::atomic_uint64_t                           hookLifecycleResyncErrors_{ 0 };
+	std::atomic_uint64_t                           hookLifecycleResyncSkipped_{ 0 };
+	std::atomic_uint64_t                           hookLifecycleOneShotTriggers_{ 0 };
+	std::atomic_uint64_t                           hookLifecycleOneShotActions_{ 0 };
+	std::atomic_uint64_t                           hookLifecyclePeriodicSuppressed_{ 0 };
+	std::atomic_uint64_t                           hookLifecycleStrictSuppressed_{ 0 };
+	bdvmi::EmulatorContext                         emulatorCtx_;
 	HvmiSettings &                                 settings_;
 	char                                           sessionId_[UUID_LENGTH + 1];
 	bool                                           isLastEventInUserspace_{ false };

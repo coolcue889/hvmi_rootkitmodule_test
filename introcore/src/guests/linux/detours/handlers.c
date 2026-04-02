@@ -760,6 +760,8 @@ void mprotect_fixup_vma_wants_writenotify(unsigned long vma)
 __default_fn_attr
 long __x64_sys_bpf(unsigned long regs)
 {
+    void *current = current_task;
+
     //
     // NOTE:
     //  In modern x86_64 kernels (including Ubuntu 5.4.0-150), __x64_sys_* wrappers take a single
@@ -771,7 +773,7 @@ long __x64_sys_bpf(unsigned long regs)
     //  Based on vmlinux disassembly for 5.4.0-150:
     //    regs->dx @ +0x60, regs->si @ +0x68, regs->di @ +0x70.
     //
-    if (!regs)
+    if (!regs || !current)
     {
         return 0;
     }
@@ -794,7 +796,7 @@ long __x64_sys_bpf(unsigned long regs)
         cmd == 19 /* BPF_RAW_TRACEPOINT_OPEN */ ||
         cmd == 27 /* BPF_LINK_CREATE */)
     {
-        vmcall_2(det___x64_sys_bpf, cmd, attr);
+        vmcall_3(det___x64_sys_bpf, current, cmd, attr);
     }
 
     return 0;
@@ -805,7 +807,14 @@ long __x64_sys_bpf(unsigned long regs)
 __default_fn_attr
 long sys_bpf(int cmd, void *attr, unsigned int size)
 {
+    void *current = current_task;
+
     (void)size;
+
+    if (!current)
+    {
+        return 0;
+    }
 
     // 同 __x64_sys_bpf，仅对敏感命令触发 hypercall。
     if (cmd == 5 /* BPF_PROG_LOAD */ ||
@@ -813,7 +822,7 @@ long sys_bpf(int cmd, void *attr, unsigned int size)
         cmd == 19 /* BPF_RAW_TRACEPOINT_OPEN */ ||
         cmd == 27 /* BPF_LINK_CREATE */)
     {
-        vmcall_2(det_sys_bpf, cmd, attr);
+        vmcall_3(det_sys_bpf, current, cmd, attr);
     }
 
     return 0;

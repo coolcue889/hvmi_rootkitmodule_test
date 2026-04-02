@@ -7,6 +7,7 @@
 #include "crc32.h"
 #include "decoder.h"
 #include "hook.h"
+#include "lixeptopt.h"
 #include "lixksym.h"
 
 
@@ -43,6 +44,13 @@ typedef enum _MODULE_STATE
 
 // 控制“Found the 'modules' list ...”日志只打印一次, 避免在重复扫描时刷屏。
 static BOOLEAN gLixModulesListLogged = FALSE;
+
+enum
+{
+    LIX_MODULE_EPT_OPT_FAMILY_GENERIC_WRITE = 3U,
+    LIX_MODULE_EPT_OPT_SOURCE_HOT_WRITE     = 2U,
+    LIX_MODULE_EPT_OPT_MODE_DEFERRED_VERIFY = 2U,
+};
 
 
 static INTSTATUS
@@ -188,8 +196,17 @@ IntLixDrvActivateProtection(
     }
 //将这个 对象 和多个虚拟内存区域关联起来 此处为从模块基址到 RoSize 的区域
 //关键参数有核心基址，核心大小，hook类型，hook回调函数，上下文信息（Driver）
-    status = IntHookObjectHookRegion(Driver->HookObject, 0, Driver->Lix.CoreLayout.Base, Driver->Lix.CoreLayout.RoSize,
-                                     IG_EPT_HOOK_WRITE, IntLixDrvHandleWrite, Driver, 0, NULL);
+    status = IntHookObjectHookRegionEptOpt(Driver->HookObject,
+                                           0,
+                                           Driver->Lix.CoreLayout.Base,
+                                           Driver->Lix.CoreLayout.RoSize,
+                                           IG_EPT_HOOK_WRITE,
+                                           IntLixDrvHandleWrite,
+                                           Driver,
+                                           0,
+                                           LIX_MODULE_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                           LIX_MODULE_EPT_OPT_MODE_DEFERRED_VERIFY,
+                                           NULL);
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectHookRegion failed for Driver->Name ->  %s Layout.Base -> 0x%llx "
@@ -205,7 +222,6 @@ IntLixDrvActivateProtection(
 
     Driver->Protected = TRUE;
     Driver->ProtectionFlag = INTRO_OPT_PROT_KM_LX_MODULES;
-
     TRACE("[INFO] Driver %s successfully hooked. GVA: 0x%llx Size: 0x%x\n",
           (char *)Driver->Name, Driver->Lix.CoreLayout.Base, Driver->Lix.CoreLayout.RoSize);
 
@@ -236,6 +252,7 @@ IntLixDrvDeactivateProtection(
     if (!INT_SUCCESS(status))
     {
         ERROR("[ERROR] IntHookObjectDestroy failed for driver %s", (char *)Driver->Name);
+        return;
     }
 
     Driver->Protected = FALSE;
@@ -1036,13 +1053,26 @@ IntLixDrvIsLegitimateTextPoke(
 
     gva = IntHookGetGlaFromGpaHook(Hook, Address);
 
-    if (!IN_RANGE_LEN(gva, ActivePatch->Gva, ActivePatch->Length))
+    // Match by GVA (normal case) or by GPA (alias mappings may write to the same physical page using a different GVA).
+    QWORD patchOffsetQ = 0;
+    if (IN_RANGE_LEN(gva, ActivePatch->Gva, ActivePatch->Length))
     {
-        WARNING("[WARNING] IntLixDrvIsLegitimateTextPoke called for 0x%llx which is not in ActivePatch range!\n", gva);
-        LOG("[INFO] Active patch is at 0x%llx and is %d bytes long\n",
-            ActivePatch->Gva, ActivePatch->Length);
+        patchOffsetQ = gva - ActivePatch->Gva;
+    }
+    else if (0 != ActivePatch->Gpa && IN_RANGE_LEN(Address, ActivePatch->Gpa, ActivePatch->Length))
+    {
+        patchOffsetQ = Address - ActivePatch->Gpa;
+    }
+    else
+    {
         return INT_STATUS_NOT_SUPPORTED;
     }
+
+    if (patchOffsetQ > 0xffffffffull)
+    {
+        return INT_STATUS_NOT_SUPPORTED;
+    }
+    DWORD patchOffset = (DWORD)patchOffsetQ;
 
     writeSize = gVcpu->AccessSize;
     if (gVcpu->Instruction.IsRepeated)
@@ -1111,7 +1141,7 @@ IntLixDrvIsLegitimateTextPoke(
         }
     }
 
-    if (0 != memcmp(pWriteBuffer, ActivePatch->Data + (gva - ActivePatch->Gva), writeSize))
+    if (0 != memcmp(pWriteBuffer, ActivePatch->Data + patchOffset, writeSize))
     {
         WARNING("[WARNING] Invalid patch write at GVA %llx with size %d\n",
                 ActivePatch->Gva, writeSize);
@@ -1287,7 +1317,7 @@ IntLixDrvHandleWrite(
 
     if (NULL == Action)
     {
-        return INT_STATUS_INVALID_PARAMETER_5;
+        return INT_STATUS_INVALID_PARAMETER_4;
     }
 //初始化操作，设置行为默认为阻止
     *Action = introGuestNotAllowed;
@@ -1307,6 +1337,12 @@ IntLixDrvHandleWrite(
 //合法则返回成功
         if (INT_SUCCESS(status) && (*Action == introGuestAllowed))
         {
+            IntLixEptOptRequestOpenBestEffort(Address,
+                                              IG_EPT_HOOK_WRITE,
+                                              0U,
+                                              LIX_MODULE_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                              LIX_MODULE_EPT_OPT_SOURCE_HOT_WRITE,
+                                              "LIX-MOD");
             return INT_STATUS_SUCCESS;
         }
 
@@ -1320,6 +1356,12 @@ IntLixDrvHandleWrite(
     if (IntLixDrvSystemBooting())
     {
         *Action = introGuestAllowed;
+        IntLixEptOptRequestOpenBestEffort(Address,
+                                          IG_EPT_HOOK_WRITE,
+                                          0U,
+                                          LIX_MODULE_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                          LIX_MODULE_EPT_OPT_SOURCE_HOT_WRITE,
+                                          "LIX-MOD");
         return INT_STATUS_SUCCESS;
     }
 
@@ -1365,6 +1407,16 @@ IntLixDrvHandleWrite(
     }
 
     IntPolicyCoreForceBetaIfNeeded(pDriver->ProtectionFlag, Action);
+
+    if (*Action == introGuestAllowed)
+    {
+        IntLixEptOptRequestOpenBestEffort(Address,
+                                          IG_EPT_HOOK_WRITE,
+                                          0U,
+                                          LIX_MODULE_EPT_OPT_FAMILY_GENERIC_WRITE,
+                                          LIX_MODULE_EPT_OPT_SOURCE_HOT_WRITE,
+                                          "LIX-MOD");
+    }
 
     return INT_STATUS_SUCCESS;
 }

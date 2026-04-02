@@ -13,6 +13,24 @@
 #include "introcore.h"
 #include "lixrk_views.h"
 
+//
+// P0-1/P0-2: unified evidence context for cross-view scans.
+// Rootkit periodic scheduling sets a per-CV run context (trigger flags + correlation id),
+// which is then used by detectors/reporters to fill EVENT_ROOTKIT_VIOLATION.Evidence consistently.
+//
+void
+IntLixRkCvSetCurrentRunContext(
+    _In_ DWORD CvId,
+    _In_ DWORD TriggerFlags,
+    _In_ QWORD CorrelationId
+    );
+
+void
+IntLixRkCvReportSummary(
+    _In_ DWORD CvId,
+    _In_opt_z_ const CHAR *CvName
+    );
+
 // CV‑1: 进程可见性交叉视图 (tasklist / PID 视图 / runqueue)。
 //  - 主要用于检测进程 DKOM 隐藏 (rkEventHiddenProcess) 以及视图不同步。
 INTSTATUS
@@ -57,6 +75,11 @@ IntLixRkPendingCv1DesyncFlush(
 void
 IntLixRkPendingHiddenSocketFlush(
     void
+    );
+
+INTSTATUS
+IntLixRkReportSocketTruthSnapshot(
+    _In_ const LIX_RK_SOCKET_VIEWS *Views
     );
 
 INTSTATUS

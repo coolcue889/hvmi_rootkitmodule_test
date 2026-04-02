@@ -3,9 +3,73 @@
 		"enabled": false,
 		"items": []
 	},
+	"eptOpt": {
+		"telemetry": false,
+		"enable": false,
+		"dump": false,
+		"openWindowMs": 200,
+		"cooldownMs": 0,
+		"hotGfnThreshold": 20,
+		"hotGfnEmergency": 1000,
+		"budgetMsPerTick": 5,
+		"maxItemsPerTick": 32,
+		"topK": 20,
+		"maxPages": 8192,
+		"slidingWindowMs": 1000,
+		"hotExecWindowMs": 10,
+		"hotWriteWindowMs": 5,
+		"hotReadWindowMs": 10,
+		"autoOpenExec": true,
+		"autoOpenWrite": true,
+		"autoOpenRead": false,
+		"deferredVerifyEnable": true,
+		"deferredVerifyMinIntervalMs": 0,
+		"deferredVerifyCommand": "!rk_bl_check",
+		"deferredVerifyCommandRead": "",
+		"deferredVerifyCommandWrite": "",
+		"deferredVerifyCommandExec": "",
+		"deferredVerifyCommandUnknown": "",
+		"deferredVerifyCommandHotRead": "",
+		"deferredVerifyCommandHotWrite": "",
+		"deferredVerifyCommandHotExec": "",
+		"deferredVerifyModeDefault": "deferred",
+		"deferredVerifyModeUnknown": "",
+		"deferredVerifyModeHotRead": "",
+		"deferredVerifyModeHotWrite": "off",
+		"deferredVerifyModeHotExec": "off",
+		"deferredVerifyOnRead": false,
+		"deferredVerifyOnWrite": true,
+		"deferredVerifyOnExec": true,
+		"deferredVerifyRunCrossView": false,
+		"deferredVerifyCrossViewOnRead": false,
+		"deferredVerifyCrossViewOnWrite": false,
+		"deferredVerifyCrossViewOnExec": false,
+		"deferredVerifyCrossViewCommand": "!rk_cv_run",
+		"deferredVerifyCrossViewCommandUnknown": "",
+		"deferredVerifyCrossViewCommandHotRead": "",
+		"deferredVerifyCrossViewCommandHotWrite": "",
+		"deferredVerifyCrossViewCommandHotExec": "",
+		"deferredVerifyFamilies": [
+			{
+				"id": 1,
+				"mode": "deferred_verify",
+				"lifecycleCommand": "!rk_inline_exec_enable|!rk_inline_exec_disable"
+			},
+			{
+				"id": 2,
+				"mode": "strict",
+				"lifecycleCommand": "!rk_bl_enable|!rk_bl_disable"
+			},
+			{
+				"id": 7,
+				"mode": "periodic_only",
+				"lifecycleCommand": "!rk_bl_enable|!rk_bl_disable"
+			}
+		]
+	},
 	"kernelSpaceMemoryIntrospection": {
 		"actions": {
-			"primaryAction": 2,
+			"primaryAction": 1,
 			"remediationAction": 5
 		},
 		"enabled": true,
@@ -13,19 +77,21 @@
 			"antimalwareDrivers": true,
 			"controlRegisters": true,
 			"driverEvents": true,
+			"processEvents": false,
 			"idtOrGdtIntegrity": true,
 			"modelSpecificRegisters": true,
 			"osFailures": true,
+			"rootkitEvents": true,
 			"xenDrivers": true
 		}
 	},
 	"userSpaceMemoryIntrospection": {
 		"applicationCrashes": true,
-		"enabled": true,
+		"enabled": false,
 		"rules": [
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -51,7 +117,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -72,7 +138,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -89,7 +155,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -113,7 +179,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -139,7 +205,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -161,7 +227,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -182,7 +248,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -201,7 +267,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {
@@ -225,7 +291,7 @@
 			},
 			{
 				"actions": {
-					"primaryAction": 2,
+					"primaryAction": 1,
 					"remediationAction": 5
 				},
 				"monitoringOptions": {

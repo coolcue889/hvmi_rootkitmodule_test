@@ -20,6 +20,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <stdio.h>
+#include <stdlib.h>
 #include <strings.h>
 #include <sys/sendfile.h>
 #include <sys/resource.h>
@@ -40,6 +41,47 @@ namespace {
 struct sigaction aoact, soact;
 
 const unsigned int HARDWARE_CONCURRENCY = std::max( std::thread::hardware_concurrency(), 2U );
+
+static void setEnvBool( const char *name, bool value )
+{
+	setenv( name, value ? "1" : "0", 1 );
+}
+
+static void setEnvU32( const char *name, uint32_t value )
+{
+	char buf[32];
+	snprintf( buf, sizeof( buf ), "%u", value );
+	setenv( name, buf, 1 );
+}
+
+static void applyEptOptEnv( const HvmiSettings &settings )
+{
+	const auto &c = settings.eptOpt_;
+
+	setEnvBool( "BDVMI_EPT_OPT_TELEMETRY", c.telemetry );
+	setEnvBool( "BDVMI_EPT_OPT_ENABLE", c.enable );
+	setEnvBool( "BDVMI_EPT_OPT_DUMP", c.dump );
+
+	setEnvU32( "BDVMI_EPT_OPT_WINDOW_MS", c.openWindowMs );
+	setEnvU32( "BDVMI_EPT_OPT_COOLDOWN_MS", c.cooldownMs );
+
+	setEnvU32( "BDVMI_EPT_OPT_HOT_GFN_THRESHOLD", c.hotGfnThreshold );
+	setEnvU32( "BDVMI_EPT_OPT_HOT_GFN_EMERGENCY", c.hotGfnEmergency );
+
+	setEnvU32( "BDVMI_EPT_OPT_BUDGET_MS_PER_TICK", c.budgetMsPerTick );
+	setEnvU32( "BDVMI_EPT_OPT_MAX_ITEMS_PER_TICK", c.maxItemsPerTick );
+
+	setEnvU32( "BDVMI_EPT_OPT_TOPK", c.topK );
+	setEnvU32( "BDVMI_EPT_OPT_MAX_PAGES", c.maxPages );
+	setEnvU32( "BDVMI_EPT_OPT_WINDOW_SLIDING_MS", c.slidingWindowMs );
+	setEnvU32( "BDVMI_EPT_OPT_HOT_EXEC_WINDOW_MS", c.hotExecWindowMs );
+	setEnvU32( "BDVMI_EPT_OPT_HOT_WRITE_WINDOW_MS", c.hotWriteWindowMs );
+	setEnvU32( "BDVMI_EPT_OPT_HOT_READ_WINDOW_MS", c.hotReadWindowMs );
+
+	setEnvBool( "BDVMI_EPT_OPT_AUTO_OPEN_EXEC", c.autoOpenExec );
+	setEnvBool( "BDVMI_EPT_OPT_AUTO_OPEN_WRITE", c.autoOpenWrite );
+	setEnvBool( "BDVMI_EPT_OPT_AUTO_OPEN_READ", c.autoOpenRead );
+}
 
 void close_handler( int sig )
 {
@@ -363,6 +405,7 @@ bool HvmiDomainHandler::hookDomain( const std::string &uuid, const std::string &
 	}
 
 	HvmiEventHandler teh( *pd, settings_ );
+	applyEptOptEnv( settings_ );
 	auto             pem = bf.eventManager( *pd, g_stop );
 
 #ifndef DISABLE_MEM_EVENT
@@ -651,5 +694,6 @@ bool HvmiDomainHandler::runLogCollector( TaskStatusHelper & /* taskHelper */, To
 
 bool HvmiDomainHandler::pollForGuestTasks( Task & /* task */, bool /* firstTask */, bool /* onViolation */ )
 {
-	return true;
+	// No task backend is wired in this build; report "no pending task" to avoid a busy loop.
+	return false;
 }

@@ -250,6 +250,8 @@ IntHookPtmAddTable(
         pPtHook->Header.Flags = Flags;
         pPtHook->Header.HookType = hookTypePtmPt;
         pPtHook->Header.Context = NULL;
+        pPtHook->Header.EptOptFamily = 0;
+        pPtHook->Header.EptOptMode = 0;
 
         pPtHook->EntriesCount = (gGuest.PaeEnabled ? 512 : 1024);
         pPtHook->RefCount = 0;
@@ -380,6 +382,8 @@ IntHookPtmSetHook(
     pPtmHook->Header.ParentHook = ParentHook;
     pPtmHook->Header.Flags = Flags;
     pPtmHook->Header.HookType = hookTypePtm;
+    pPtmHook->Header.EptOptFamily = 0;
+    pPtmHook->Header.EptOptMode = 0;
 
     pPtmHook->Callback = Callback;
     pPtmHook->Address = Address;

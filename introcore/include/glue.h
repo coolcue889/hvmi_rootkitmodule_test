@@ -225,6 +225,34 @@ IntSetEPTPageProtection(
     _In_ BYTE Execute
     );
 
+INTSTATUS
+IntEptOptRequestOpen(
+    _In_ DWORD EptIndex,
+    _In_ QWORD Gpa,
+    _In_ DWORD Access,
+    _In_ DWORD WindowMs,
+    _In_ DWORD Reason,
+    _In_ DWORD Family
+    );
+
+INTSTATUS
+IntEptOptRegisterHookPage(
+    _In_ DWORD EptIndex,
+    _In_ QWORD Gpa,
+    _In_ DWORD Access,
+    _In_ DWORD Family,
+    _In_ DWORD Mode
+    );
+
+INTSTATUS
+IntEptOptUnregisterHookPage(
+    _In_ DWORD EptIndex,
+    _In_ QWORD Gpa,
+    _In_ DWORD Access,
+    _In_ DWORD Family,
+    _In_ DWORD Mode
+    );
+
 __nonnull() INTSTATUS
 IntGetSPPPageProtection(
     _In_ QWORD Gpa,

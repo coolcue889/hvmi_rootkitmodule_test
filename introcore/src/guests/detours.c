@@ -44,8 +44,8 @@ static DETOURS_STATE gDetours =
     .DetoursList = LIST_HEAD_INIT(gDetours.DetoursList)
 };
 
-// Linux detour function prologues are memcloaked + write-protected by default. For testing PoCs we now default this
-// protection to DISABLED; use the debugger commands to re-enable in production-like runs.
+// Linux detour function prologues are memcloaked + write-protected by default. For controlled PoC testing you can
+// disable this via debugger commands; our development/testing builds default this protection to DISABLED.
 static BOOLEAN gLixDetourWriteProtectionEnabled = FALSE;
 
 /// @brief  Iterates the linked list in #gDetours.
@@ -847,11 +847,11 @@ IntDetHandleWrite(
         // the final written value. However, MOVS reads from a different memory location (source), so providing the
         // destination bytes as MemoryValue would be incorrect. In that case, let the decoder read the source itself.
         //
-        const BYTE *memValue = (gVcpu->Instruction.Instruction == ND_INS_MOVS) ? NULL : (memcloakData + regionOffset);
+        BYTE *memValue = (gVcpu->Instruction.Instruction == ND_INS_MOVS) ? NULL : (memcloakData + regionOffset);
 
         status = IntDecGetWrittenValueFromInstruction(&gVcpu->Instruction,
                                                      &gVcpu->Regs,
-                                                     (PBYTE)memValue,
+                                                     memValue,
                                                      &writtenValue);
         if (!INT_SUCCESS(status) || 0 == writtenValue.Size)
         {
@@ -876,7 +876,7 @@ IntDetHandleWrite(
             return status;
         }
 
-        LOG("[DETOUR] (testing) patched detour prologue @0x%llx (+%u, size=%u).\n",
+        TRACE("[DETOUR] (testing) patched detour prologue @0x%llx (+%u, size=%u).\n",
             RegionVirtualAddress, regionOffset, finalSize);
 
         return INT_STATUS_SUCCESS;

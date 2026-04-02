@@ -81,6 +81,21 @@ IntHookObjectHookRegion(
     );
 
 INTSTATUS
+IntHookObjectHookRegionEptOpt(
+    _In_ void *Object,
+    _In_ QWORD Cr3,
+    _In_ QWORD Gla,
+    _In_ SIZE_T Length,
+    _In_ BYTE Type,
+    _In_ void *Callback,
+    _In_opt_ void *Context,
+    _In_opt_ DWORD Flags,
+    _In_ DWORD EptOptFamily,
+    _In_ DWORD EptOptMode,
+    _Out_opt_ HOOK_REGION_DESCRIPTOR **Region
+    );
+
+INTSTATUS
 IntHookObjectRemoveRegion(
     _Inout_ HOOK_REGION_DESCRIPTOR **Region,
     _In_ DWORD Flags
